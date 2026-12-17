@@ -19,6 +19,7 @@
       },
       "expires": "2027-02-07",
       "max_alerts": 0,
+      "report_hours": 6,
       "paused": false
     }
   ]
