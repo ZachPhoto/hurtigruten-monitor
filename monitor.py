@@ -24,11 +24,13 @@
 """
 import base64
 import datetime as dt
+import hashlib
 import json
 import os
 import random
 import smtplib
 import ssl
+import subprocess
 import sys
 import time
 from email.mime.text import MIMEText
@@ -147,8 +149,48 @@ def mask(value):
 
 # ---------------------------------------------------------------- 客户配置
 
+# ---- 客户资料加密存放在仓库里（customers.enc），不用手动设 Secret。
+# 用的是 NaCl SealedBox：谁都能用公钥 customers.pub 加密，只有 GitHub Actions 能解密。
+# 私钥不单独保存，而是每次运行时从已有的 Secret SMTP_PASS 推算出来，所以不需要新建任何 Secret。
+# （换了 Gmail 应用密码后，用 pubkey 模式拿新公钥，重新加密一次 customers.enc 即可。）
+ENC_FILE = HERE / "customers.enc"
+KEY_LABEL = b"hurtigruten-monitor/customers/v1|"
+
+
+def _private_key():
+    from nacl.public import PrivateKey
+    pwd = os.environ.get("SMTP_PASS", "").replace(" ", "")
+    if not pwd:
+        raise RuntimeError("没有 SMTP_PASS，无法解密客户资料")
+    return PrivateKey(hashlib.sha256(KEY_LABEL + pwd.encode()).digest())
+
+
+def _latest_enc():
+    """在 Actions 里每轮都从 main 拿最新的 customers.enc：新客户提交后几分钟内生效，不用重启监控。"""
+    if IN_ACTIONS:
+        try:
+            subprocess.run(["git", "fetch", "-q", "--depth=1", "origin", "main"], cwd=HERE,
+                           check=True, timeout=60, capture_output=True)
+            out = subprocess.run(["git", "show", "FETCH_HEAD:customers.enc"], cwd=HERE,
+                                 timeout=30, capture_output=True, text=True)
+            if out.returncode == 0:
+                return out.stdout.strip()
+        except Exception as e:  # noqa: BLE001
+            log(f"[customers] 拉取最新 customers.enc 失败（{type(e).__name__}），用本次检出的版本")
+    return ENC_FILE.read_text(encoding="utf-8").strip() if ENC_FILE.exists() else ""
+
+
+def decrypt_customers(blob):
+    from nacl.public import SealedBox
+    try:
+        return SealedBox(_private_key()).decrypt(base64.b64decode(blob)).decode("utf-8")
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError("客户资料 customers.enc 解密失败：可能是 Gmail 应用密码换了，需要重新加密") from e
+
+
 def load_customers():
-    raw = os.environ.get("CUSTOMERS_JSON", "").strip()
+    enc = _latest_enc()
+    raw = decrypt_customers(enc) if enc else os.environ.get("CUSTOMERS_JSON", "").strip()
     if not raw:
         local = HERE / "customers.json"
         if not local.exists():
@@ -960,6 +1002,11 @@ def run_loop():
 
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else "check"
+    if mode == "pubkey":
+        # 打印加密用的公钥（公开也没关系），写进仓库的 customers.pub
+        log("PUBKEY=" + base64.b64encode(bytes(_private_key().public_key)).decode())
+        return
+
     if mode == "check":
         sys.exit(0 if run_loop() else 1)
     customers = load_customers()

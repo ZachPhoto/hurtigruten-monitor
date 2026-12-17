@@ -6,7 +6,8 @@
   python manage.py pause C001       暂停（客户已订到 / 退款）
   python manage.py resume C001      恢复
   python manage.py remove C001      删除
-  python manage.py push             把 customers.json 上传到 GitHub Secret CUSTOMERS_JSON
+  python manage.py seal             把 customers.json 加密成 customers.enc（提交到仓库后几分钟内生效，推荐）
+  python manage.py push             （旧办法）把 customers.json 上传到 GitHub Secret CUSTOMERS_JSON
                                     （需要已安装并登录 GitHub CLI：gh auth login）
 
 改完记得 push，云端监控才会生效。
@@ -192,6 +193,16 @@ def push():
         print("自动重启监控没成功：请到 GitHub Actions 手动运行一次 check，否则最晚 2 小时后才生效。")
 
 
+def seal():
+    """用仓库里的公钥 customers.pub 加密客户资料。公钥谁都能看，只有 GitHub Actions 能解密。"""
+    import base64
+    from nacl.public import PublicKey, SealedBox
+    pub = PublicKey(base64.b64decode((HERE / "customers.pub").read_text().strip()))
+    raw = json.dumps(load(), ensure_ascii=False).encode("utf-8")
+    (HERE / "customers.enc").write_text(base64.b64encode(SealedBox(pub).encrypt(raw)).decode() + "\n")
+    print("已生成 customers.enc。提交并推到 main 后，云端监控几分钟内就会用上新资料。")
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "list"
     arg = sys.argv[2] if len(sys.argv) > 2 else None
@@ -203,6 +214,8 @@ def main():
         set_paused(arg, cmd == "pause")
     elif cmd == "remove" and arg:
         remove(arg)
+    elif cmd == "seal":
+        seal()
     elif cmd == "push":
         push()
     else:

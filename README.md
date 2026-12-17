@@ -82,13 +82,19 @@ Havila 港到港实测（2026-12）只卖下面几种，按官网返回的价格
 Havila 用的是同一套代码（另有夏季的 `HJF` Hjørundfjorden，未收录）。任意两个港口之间、南行北行都能监控。
 可以先用 Actions 的 `selftest` 模式试查，target 填 `BGO-TRD@2027-01-20`；查 Havila 前面加 `havila:`，如 `havila:TOS-SVJ@2027-01-11`。
 
-## 接单流程
-1. 让客户填问卷：航线、日期、人数、舱型偏好、提醒方式（推荐微信：让客户关注 Server酱 或 PushPlus 拿到 key 发给你）
-2. 本地运行 `python manage.py add`，按提示录入
-3. `python manage.py push` 上传到 GitHub Secret 并自动重启云端监控，新客户马上生效（需要先装 [GitHub CLI](https://cli.github.com) 并 `gh auth login`；在哪个文件夹运行都行）
-4. Actions → 挪威邮轮余票监控 → Run workflow，mode 填 `test-notify`，target 填客户编号，确认客户收到测试消息
-5. 第一单时：把 `monitor.yml` 里 `schedule` 两行取消注释并提交，定时接力就开了
-6. 客户订到后：`python manage.py pause C001` 再 `push`
+## 接单流程（全部在云端完成，不用手动设 Secret）
+1. 让客户填问卷：航线、日期、人数、舱型偏好、几小时收一次报告，提醒留 **QQ 邮箱**（客户在微信里开“QQ邮箱提醒”，有邮件就在微信弹出）
+2. 录入客户到 `customers.json`（`python manage.py add`），然后 `python manage.py seal` 加密成 `customers.enc`
+3. 把 `customers.enc` 提交到 main：正在跑的监控每轮都会拉最新的 `customers.enc`，几分钟内自动生效，客户会收到“📌已开始监控”
+4. 第一单时：把 `monitor.yml` 里 `schedule` 两行取消注释并提交
+5. 客户订到后：`pause` → `seal` → 提交，客户会收到“🔚监控已结束”
+
+### 客户资料怎么保密
+- `customers.enc` 用公钥 `customers.pub` 加密（NaCl SealedBox），公开仓库里别人只能看到乱码
+- 解密私钥不保存在任何地方，每次运行时由已有的 Secret `SMTP_PASS` 推算出来，所以**不需要新建 Secret**
+- 换了 Gmail 应用密码后：Actions 里跑一次 `pubkey` 模式拿新公钥，更新 `customers.pub`，再 `seal` 一次
+- `customers.json`（明文）不进仓库（已在 .gitignore）
+- 仍兼容旧办法：没有 `customers.enc` 时读 Secret `CUSTOMERS_JSON`
 
 ## 需要的 Secrets（Settings → Secrets and variables → Actions）
 | 名称 | 说明 |
