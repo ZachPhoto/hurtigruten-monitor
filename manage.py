@@ -36,7 +36,15 @@ for _code, (_no, _zh) in _PORTS.items():
     PORTS[_plain(_no)] = _code
     PORTS[_zh.split("（")[0]] = _code
     PORTS[_code.lower()] = _code
-PORTS["北角"] = "HVG"
+# 常见的其他中文译名 / 简称
+for _alias, _code in {
+    "北角": "HVG", "斯沃尔韦尔": "SVJ", "斯沃尔沃": "SVJ", "斯沃尔维尔": "SVJ", "罗弗敦": "SVJ",
+    "博多": "BOO", "博德": "BOO", "特罗姆索": "TOS", "特罗姆斯": "TOS", "特罗姆瑟": "TOS",
+    "卑尔根": "BGO", "希尔克内斯": "KKN", "基尔克内斯": "KKN", "希尔科内斯": "KKN",
+    "特隆赫姆": "TRD", "特隆海姆": "TRD", "奥勒松": "AES", "哈默弗斯特": "HFT", "哈默菲斯特": "HFT",
+    "霍宁斯沃格": "HVG", "斯坦松": "STU", "哈尔斯塔": "HRD", "哈尔斯塔德": "HRD",
+}.items():
+    PORTS[_alias] = _code
 CATS = {"1": "PolarInside", "2": "PolarOutside", "3": "ArcticSuperior", "4": "ExpeditionSuite", "5": "DECK"}
 
 
@@ -49,16 +57,50 @@ def save(data):
     print(f"已保存到 {FILE.name}。记得运行 python manage.py push 同步到云端。")
 
 
-def ask(q, default=""):
-    a = input(f"{q}{f' [{default}]' if default else ''}：").strip()
-    return a or default
+REPO = "lukaphoto2024-alt/hurtigruten-monitor"
+
+
+def ask(q, default="", check=None):
+    """提问；填错了会提示并让你重填，不会把前面填好的内容弄丢。"""
+    while True:
+        a = input(f"{q}{f' [{default}]' if default else ''}：").strip() or default
+        if check is None:
+            return a
+        try:
+            return check(a)
+        except (ValueError, KeyError) as e:
+            print(f"  填写有误：{e}，请重新填。")
 
 
 def port(name):
-    code = PORTS.get(_plain(name)) or PORTS.get(name.strip())
+    code = PORTS.get(_plain(name)) or PORTS.get(name.strip()) or PORTS.get(name.strip().split("（")[0])
     if not code:
-        sys.exit(f"不认识的港口：{name}。可用港口：" + "、".join(f"{v[1].split('（')[0]}({k})" for k, v in _PORTS.items()))
+        raise ValueError(f"不认识的港口“{name}”。可用港口：" +
+                         "、".join(f"{v[1].split('（')[0]}({k})" for k, v in _PORTS.items()))
     return code
+
+
+def _route(line):
+    parts = line.replace("→", " ").replace("-", " ").replace("，", " ").replace(",", " ").split()
+    if len(parts) != 2:
+        raise ValueError("起点和终点之间用空格隔开，如“特罗姆瑟 斯沃尔维尔”")
+    return {"from": port(parts[0]), "to": port(parts[1])}
+
+
+def _dates(text):
+    ds = [d.strip() for d in text.replace("，", ",").split(",") if d.strip()]
+    if not ds:
+        raise ValueError("至少填一个日期")
+    for d in ds:
+        dt.date.fromisoformat(d)
+    return sorted(ds)
+
+
+def _int(text):
+    n = int(text)
+    if n < 0:
+        raise ValueError("不能是负数")
+    return n
 
 
 def add():
@@ -71,17 +113,21 @@ def add():
     while True:
         line = input("  航线：").strip()
         if not line:
-            break
-        a, b = line.split()[:2]
-        routes.append({"from": port(a), "to": port(b)})
+            if routes:
+                break
+            print("  至少填一段航线。")
+            continue
+        try:
+            routes.append(_route(line))
+            print(f"    已记录 {routes[-1]['from']} → {routes[-1]['to']}")
+        except ValueError as e:
+            print(f"  填写有误：{e}，请重新填这一行。")
     print("盯哪家：1 海达路德 Hurtigruten  2 哈维拉 Havila  3 两家都盯")
-    operators = {"1": ["hurtigruten"], "2": ["havila"], "3": ["hurtigruten", "havila"]}.get(ask("选择", "1"))
-    if not operators:
-        sys.exit("只能填 1、2 或 3")
-    dates = [d.strip() for d in ask("出发日期（挪威当地，多个用逗号，如 2027-02-07,2027-02-08）").split(",") if d.strip()]
-    for d in dates:
-        dt.date.fromisoformat(d)
-    adults = int(ask("人数（同住一间）", "2"))
+    operators = ask("选择", "1", lambda a: {"1": ["hurtigruten"], "2": ["havila"],
+                                            "3": ["hurtigruten", "havila"]}[a])
+    dates = ask("出发日期（挪威当地的开船日期；凌晨 1:30 开的船就填当天，多个用逗号，如 2027-02-09,2027-02-10）",
+                check=_dates)
+    adults = ask("人数（同住一间）", "2", _int)
     print("舱型：1 内舱无窗  2 外舱有窗  3 高级外舱  4 套房  5 大厅座位")
     print("  （Havila：1=Interior 内舱，2=Seaview 海景舱，4=套房，5=甲板位/躺椅；3 对 Havila 无效）")
     cats = [CATS[x] for x in ask("要盯哪些（如 1235）", "1235") if x in CATS]
@@ -92,13 +138,17 @@ def add():
         "wecom": ask("企业微信群机器人 key（可空）"),
     }
     notify = {k: v for k, v in notify.items() if v}
-    if not notify:
-        sys.exit("至少要填一个提醒渠道")
+    while not notify:
+        print("  至少要填一个提醒渠道。")
+        notify = {k: v for k, v in {
+            "email": [e.strip() for e in ask("提醒邮箱（多个用逗号）").split(",") if e.strip()],
+            "serverchan": ask("Server酱 SendKey（可空）"),
+        }.items() if v}
     data["customers"].append({
         "id": cid, "note": note, "operators": operators, "routes": routes, "dates": sorted(dates), "adults": adults,
-        "categories": cats, "accessible": ask("Havila 无障碍舱也提醒吗（y/n）", "n").lower() == "y",
-        "notify": notify, "expires": ask("服务截止日期", max(dates)),
-        "max_alerts": int(ask("最多提醒几次（0=不限）", "0")), "paused": False,
+        "categories": cats or list(CATS.values())[:3] + ["DECK"], "accessible": ask("Havila 无障碍舱也提醒吗（y/n）", "n").lower() == "y",
+        "notify": notify, "expires": ask("服务截止日期", max(dates), lambda d: dt.date.fromisoformat(d).isoformat()),
+        "max_alerts": ask("最多提醒几次（0=不限）", "0", _int), "paused": False,
     })
     save(data)
     print(f"建议上传后在 GitHub Actions 里手动运行一次 test-notify {cid}，确认客户能收到。")
@@ -125,8 +175,20 @@ def remove(cid):
 
 def push():
     raw = json.dumps(load(), ensure_ascii=False)
-    subprocess.run(["gh", "secret", "set", "CUSTOMERS_JSON", "--body", raw], check=True, cwd=HERE)
-    print("已更新 GitHub Secret CUSTOMERS_JSON，下一轮监控生效。")
+    # 指定仓库，在哪个文件夹运行都能推（需要已安装 GitHub CLI 并 gh auth login）
+    subprocess.run(["gh", "secret", "set", "CUSTOMERS_JSON", "--repo", REPO, "--body", raw], check=True, cwd=HERE)
+    print("已更新 GitHub Secret CUSTOMERS_JSON。")
+    # 正在跑的查询循环读的是旧客户列表：停掉它，马上重新开一段，新客户立刻生效
+    try:
+        out = subprocess.run(["gh", "run", "list", "--repo", REPO, "--workflow", "monitor.yml",
+                              "--status", "in_progress", "--json", "databaseId", "-q", ".[].databaseId"],
+                             check=True, capture_output=True, text=True).stdout.split()
+        for run_id in out:
+            subprocess.run(["gh", "run", "cancel", run_id, "--repo", REPO], check=False)
+        subprocess.run(["gh", "workflow", "run", "monitor.yml", "--repo", REPO, "-f", "mode=check"], check=True)
+        print("已重启云端监控，新客户资料马上生效（1~2 分钟后可在 GitHub Actions 里看到）。")
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        print("自动重启监控没成功：请到 GitHub Actions 手动运行一次 check，否则最晚 2 小时后才生效。")
 
 
 def main():

@@ -1,9 +1,12 @@
 name: 挪威邮轮余票监控
 
 # 有客户时把下面两行取消注释即开启定时监控。没有客户时脚本会直接退出，几乎不耗时间。
+# 查询频率不靠定时：每次运行会在里面循环查询约 2 小时（每 5 分钟一次，仓库变量 CHECK_INTERVAL_MIN 可改），
+# 定时每 30 分钟启动一次只是“接力”：上一段还在跑时，新的一段排队等着，上一段一结束马上接上。
+# 所以就算 GitHub 定时晚了或漏了一两次，查询也不会断。
 on:
   # schedule:
-  #   - cron: "3-59/10 * * * *"   # 每 10 分钟，避开整点高峰（GitHub 高峰期可能会晚几分钟）
+  #   - cron: "7,37 * * * *"
   workflow_dispatch:
     inputs:
       mode:
@@ -16,14 +19,15 @@ on:
 permissions:
   contents: write
 
+# 只有正常查询(check)排队接力；test-notify / selftest / list 各自立刻运行，不用等查询循环结束
 concurrency:
-  group: monitor
+  group: ${{ (github.event.inputs.mode || 'check') == 'check' && 'monitor' || format('manual-{0}', github.run_id) }}
   cancel-in-progress: false
 
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 140
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -37,6 +41,7 @@ jobs:
 
       # 提醒记录存在 Actions 缓存里，不提交到公开仓库
       - name: Restore state
+        if: ${{ (github.event.inputs.mode || 'check') == 'check' }}
         uses: actions/cache/restore@v4
         with:
           path: state
@@ -52,13 +57,15 @@ jobs:
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
           USE_BROWSER: ${{ vars.USE_BROWSER }}
-          JITTER_MAX_SECONDS: ${{ github.event_name == 'schedule' && '90' || '0' }}
+          JITTER_MAX_SECONDS: ${{ github.event_name == 'schedule' && '60' || '0' }}
+          CHECK_INTERVAL_MIN: ${{ vars.CHECK_INTERVAL_MIN || '5' }}
+          LOOP_MINUTES: ${{ (github.event.inputs.mode || 'check') == 'check' && '115' || '0' }}
           MODE: ${{ github.event.inputs.mode || 'check' }}
           TARGET: ${{ github.event.inputs.target || 'admin' }}
         run: python monitor.py "$MODE" "$TARGET"
 
       - name: Save state
-        if: always()
+        if: ${{ always() && (github.event.inputs.mode || 'check') == 'check' }}
         uses: actions/cache/save@v4
         with:
           path: state

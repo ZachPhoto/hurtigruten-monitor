@@ -1,6 +1,6 @@
 # 挪威沿海邮轮余票监控（多客户版）
 
-每 10 分钟查一次 **Hurtigruten 海达路德** 和 **Havila 哈维拉** 的港到港航线，发现符合客户条件的舱位就通过邮件 / 微信提醒。
+每 5 分钟查一次 **Hurtigruten 海达路德** 和 **Havila 哈维拉** 的港到港航线，发现符合客户条件的舱位就通过邮件 / 微信提醒。
 两家走同一条 Bergen–Kirkenes 沿海航线、港口代码相同，客户可以只盯一家，也可以两家都盯。
 **只提醒，不自动下单，不保证一定能订到。**
 
@@ -85,9 +85,10 @@ Havila 用的是同一套代码（另有夏季的 `HJF` Hjørundfjorden，未收
 ## 接单流程
 1. 让客户填问卷：航线、日期、人数、舱型偏好、提醒方式（推荐微信：让客户关注 Server酱 或 PushPlus 拿到 key 发给你）
 2. 本地运行 `python manage.py add`，按提示录入
-3. `python manage.py push` 上传到 GitHub Secret（需要先装 [GitHub CLI](https://cli.github.com) 并 `gh auth login`）
+3. `python manage.py push` 上传到 GitHub Secret 并自动重启云端监控，新客户马上生效（需要先装 [GitHub CLI](https://cli.github.com) 并 `gh auth login`；在哪个文件夹运行都行）
 4. Actions → 挪威邮轮余票监控 → Run workflow，mode 填 `test-notify`，target 填客户编号，确认客户收到测试消息
-5. 客户订到后：`python manage.py pause C001` 再 `push`
+5. 第一单时：把 `monitor.yml` 里 `schedule` 两行取消注释并提交，定时接力就开了
+6. 客户订到后：`python manage.py pause C001` 再 `push`
 
 ## 需要的 Secrets（Settings → Secrets and variables → Actions）
 | 名称 | 说明 |
@@ -97,14 +98,22 @@ Havila 用的是同一套代码（另有夏季的 `HJF` Hjørundfjorden，未收
 | `SMTP_HOST` / `SMTP_PORT` | 可选，默认 `smtp.gmail.com` / `465` |
 | `ADMIN_NOTIFY` | 可选，你自己的告警渠道，格式同 `notify`，如 `{"serverchan":"SCT..."}`；不填就发到 `SMTP_USER` |
 
+## 查询频率
+- 不靠 GitHub 定时准点：每次运行在里面循环查约 2 小时，每 5 分钟一次（仓库 Variables 里 `CHECK_INTERVAL_MIN` 可改）
+- 定时每 30 分钟启动一次只是接力：上一段还在跑时新的一段排队，上一段结束立刻接上；GitHub 晚了、漏了一两次都不会断档
+- 公开仓库 Actions 分钟数不限，一直跑不花钱
+
 ## 异常告警
+- 每天北京时间 9 点后发一条【日报】给管理员：运行次数、两家接口对照查询结果、每个客户的状态。**哪天没收到日报，就是监控停了**
+- 官网返回格式变了（改版）也算查询失败，走下面的告警流程
+- 程序本身出错（比如客户资料写坏）→ 立刻告警，之后每 1.5 小时提醒一次
 - 两家分开查、分开计数：一家官网出问题不影响另一家的提醒
-- 某家连续 3 次查询失败（官网改版、限流）→ 给管理员发告警，之后每 3 小时提醒一次，恢复后再通知
+- 某家连续 3 次查询失败（官网改版、限流）→ 给管理员发告警，之后每 1.5 小时提醒一次，恢复后再通知
 - 客户有票但所有渠道都发送失败 → 给管理员发告警，并在下一轮重试
 
 ## 对官网友好
 - 所有客户的需求合并查询：同一航线 + 人数只请求一次，日期取并集
-- 请求之间随机间隔，定时任务随机推迟 0–90 秒
+- 请求之间随机间隔，每轮间隔随机 ±20 秒
 - 遇到限流（HTTP 429）立即停止本轮
 - 如果 GitHub 服务器被官网拦截，在 Variables 里加 `USE_BROWSER=true`，改用无头浏览器查询
 

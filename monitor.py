@@ -113,6 +113,14 @@ PORT_NAMES = {k: v[0] for k, v in PORTS.items()}
 
 FAIL_ALERT_AFTER = int(os.environ.get("FAIL_ALERT_AFTER") or 3)   # 连续失败几次后告警
 FAIL_ALERT_EVERY = int(os.environ.get("FAIL_ALERT_EVERY") or 18)  # 之后每隔几次再提醒一次
+BEIJING = dt.timezone(dt.timedelta(hours=8))
+# 查询频率：一次 GitHub 运行里循环查询，每 CHECK_INTERVAL_MIN 分钟一次，持续 LOOP_MINUTES 分钟。
+# 这样不依赖 GitHub 定时准点（高峰期常晚 10~30 分钟甚至漏跑），定时只负责“接力”启动下一段。
+CHECK_INTERVAL_MIN = float(os.environ.get("CHECK_INTERVAL_MIN") or 5)
+LOOP_MINUTES = float(os.environ.get("LOOP_MINUTES") or 0)  # 0 = 只查一次
+REPORT_HOUR = int(os.environ.get("REPORT_HOUR") or 9)  # 每天北京时间几点后发“监控正常”日报
+# 日报里的对照查询：查热门航线未来四周，正常情况总能查到航次；查到 0 个说明接口可能坏了
+CANARY = {"hurtigruten": ("TOS", "SVJ"), "havila": ("TOS", "SVJ")}
 
 
 def oslo_offset(day: dt.date) -> dt.timedelta:
@@ -235,7 +243,7 @@ class Fetcher:
             try:
                 r = self.s.post(API, json=body, timeout=30)
                 if r.status_code == 200:
-                    return r.json()
+                    return self._check_shape(r.json())
                 if r.status_code == 429:
                     raise RuntimeError("被官网限流（HTTP 429），本轮停止")
                 log(f"[http] status {r.status_code}")
@@ -246,14 +254,22 @@ class Fetcher:
             if os.environ.get("USE_BROWSER") != "true":
                 raise RuntimeError("普通请求失败；如持续出现，在仓库 Variables 里加 USE_BROWSER=true")
             self._open_browser()
-        return self.browser_page.evaluate(
+        return self._check_shape(self.browser_page.evaluate(
             """async (b) => {
                 const r = await fetch('/nellie-coastal-v2/api/availability', {
                     method: 'POST', headers: {'Content-Type': 'application/json'},
                     body: JSON.stringify(b)});
                 if (!r.ok) throw new Error('HTTP ' + r.status);
                 return await r.json();
-            }""", body)
+            }""", body))
+
+    @staticmethod
+    def _check_shape(data):
+        """官网改版时返回格式会变：在这里就报错，才能走“连续失败→告警”的流程，而不是后面崩掉没人知道。"""
+        if not isinstance(data, list) or any(
+                not isinstance(v, dict) or "departureDateTime" not in v for v in data):
+            raise RuntimeError(f"海达路德接口返回格式变了（{type(data).__name__}），可能是官网改版")
+        return data
 
     def _open_browser(self):
         from playwright.sync_api import sync_playwright
@@ -348,7 +364,10 @@ class HavilaFetcher:
     def search(self, frm, to, adults, first, last):
         """返回统一格式的航次列表：[{date, time, arrive, ship, cats:[{cat, code, label, accessible, count, price}]}]"""
         out = []
-        for p in self.post(self.body(frm, to, adults, first, last)):
+        data = self.post(self.body(frm, to, adults, first, last))
+        if not isinstance(data, list):
+            raise RuntimeError(f"Havila 接口返回格式变了（{type(data).__name__}），可能是官网改版")
+        for p in data:
             if p.get("locFrom") != frm or p.get("locTo") != to:
                 continue
             start = p["startDateVal"]["local"]  # 挪威本地时间，如 2027-01-11T01:30
@@ -608,20 +627,70 @@ def save_state(state):
 
 # ---------------------------------------------------------------- 主流程
 
+def canary(op):
+    """对照查询：返回查到的航次数；出错返回错误说明。"""
+    frm, to = CANARY[op]
+    first = dt.date.today() + dt.timedelta(days=3)
+    sample = {"id": "CANARY", "routes": [{"from": frm, "to": to}], "adults": 2, "operators": [op],
+              "dates": [(first + dt.timedelta(days=i)).isoformat() for i in range(28)],
+              "categories": DEFAULT_CATEGORIES}
+    f = HavilaFetcher() if op == "havila" else Fetcher()
+    try:
+        return sum(len(v) for v in fetch_all({op: f}, [sample]).values())
+    except Exception as e:  # noqa: BLE001
+        return f"出错：{e}"
+    finally:
+        f.close()
+
+
+def daily_report(state, customers, active, failed):
+    """每天发一次“监控正常运行”日报给管理员。哪天没收到，就说明定时任务停了或整个流程崩了。"""
+    now = dt.datetime.now(BEIJING)
+    if now.hour < REPORT_HOUR or state.get("last_report") == now.date().isoformat():
+        return
+    if os.environ.get("GITHUB_EVENT_NAME", "schedule") != "schedule":
+        return  # 手动运行不算
+    runs = state.get("runs_since_report", 0)
+    since = state.get("last_report_at")
+    lines = [f"北京时间 {now:%m-%d %H:%M}，监控中客户 {len(active)} 个（共 {len(customers)} 个）。"]
+    if since:
+        hours = (now - dt.datetime.fromisoformat(since)).total_seconds() / 3600
+        expect = hours * 60 / CHECK_INTERVAL_MIN
+        lines.append(f"过去 {hours:.0f} 小时运行 {runs} 次（理想约 {expect:.0f} 次）。")
+        if expect and runs < expect * 0.5:
+            lines.append("⚠ 运行次数不到一半，GitHub 定时明显延迟或漏跑。")
+    for op in OPERATORS:
+        if not any(op in c["operators"] for c in active):
+            continue
+        n = canary(op)
+        frm, to = CANARY[op]
+        status = "本轮查询失败" if op in failed else "正常"
+        warn = " ⚠ 查不到任何航次，接口可能有变化，请跑一次 selftest 看看" if n == 0 or isinstance(n, str) else ""
+        lines.append(f"{OPERATORS[op]}：{status}；对照查询 {PORT_NAMES[frm]}→{PORT_NAMES[to]} 未来四周 {n} 个航次{warn}")
+    cst = state.get("customers", {})
+    for c in active:
+        st = cst.get(c["id"], {})
+        lines.append(f"  {c['id']}：{'、'.join(route_name(r) for r in c['routes'])} {','.join(c['dates'])}，"
+                     f"当前可订 {len(st.get('seen', {}))} 项，已提醒 {st.get('alerts', 0)} 次")
+    ok, _ = notify("admin", admin_channels(), "【日报】余票监控运行正常", "\n".join(lines) +
+                   "\n\n每天这个时间左右发一次。哪天没收到，请去 GitHub Actions 看看定时任务是不是停了。")
+    if ok:
+        state["last_report"] = now.date().isoformat()
+        state["last_report_at"] = now.isoformat(timespec="seconds")
+        state["runs_since_report"] = 0
+
+
 def check(customers):
     today = dt.date.today()
     state = load_state()
+    state["runs_since_report"] = state.get("runs_since_report", 0) + 1
     cstate = state.setdefault("customers", {})
     active = [c for c in customers if is_active(c, today)]
     log(f"客户 {len(customers)} 个，监控中 {len(active)} 个")
     if not active:
+        state.pop("crash_streak", None)
         save_state(state)
-        return
-
-    # 定时任务大家都在整点附近跑，随机推迟一点，避免固定节奏
-    jitter = float(os.environ.get("JITTER_MAX_SECONDS") or 0)
-    if jitter:
-        time.sleep(random.uniform(0, jitter))
+        return None  # 没有要监控的客户：循环也不用继续了
 
     # 两家公司分开查、分开记失败次数：一家官网出问题不影响另一家的客户
     voyages, failed = {}, set()
@@ -650,8 +719,10 @@ def check(customers):
                    f"之前连续失败 {state[key]} 次，现已恢复。")
         state[key] = 0
     if failed and not voyages:
+        state.pop("crash_streak", None)
+        daily_report(state, customers, active, failed)
         save_state(state)
-        sys.exit(1)
+        return False
     state["last_ok"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
     for c in active:
@@ -689,13 +760,60 @@ def check(customers):
     for cid in list(cstate):
         if cid not in ids:
             del cstate[cid]
+    state.pop("crash_streak", None)
+    daily_report(state, customers, active, failed)
     save_state(state)
-    if failed:
-        sys.exit(1)  # 有一家查询失败：让 Actions 这次显示红色，方便发现
+    return not failed
+
+
+def crash_alert(e):
+    """程序本身出错（客户配置写坏、官网返回了意料之外的数据等）：同样告警，不能只在 Actions 里显示红叉。"""
+    state = load_state()
+    n = state["crash_streak"] = state.get("crash_streak", 0) + 1
+    if n == 1 or n % FAIL_ALERT_EVERY == 0:
+        try:
+            notify("admin", admin_channels(), f"【监控异常】程序出错（连续 {n} 次）",
+                   f"{type(e).__name__}: {e}\n\n监控这几轮没有正常工作，请看 GitHub Actions 日志。")
+        except Exception as e2:  # noqa: BLE001
+            log(f"告警也发不出去：{type(e2).__name__}")
+    save_state(state)
+
+
+def run_once():
+    try:
+        return check(load_customers())
+    except Exception as e:  # noqa: BLE001
+        log(f"程序出错：{type(e).__name__}: {e}")
+        crash_alert(e)
+        return False
+
+
+def run_loop():
+    """循环查询直到 LOOP_MINUTES 用完。任何一轮出错都只告警、不退出，下一轮照常查。"""
+    jitter = float(os.environ.get("JITTER_MAX_SECONDS") or 0)
+    if jitter:  # 别总在整点附近请求
+        time.sleep(random.uniform(0, jitter))
+    start = time.monotonic()
+    interval = CHECK_INTERVAL_MIN * 60
+    all_ok, n = True, 0
+    while True:
+        n += 1
+        log(f"===== 第 {n} 轮  {dt.datetime.now(BEIJING):%m-%d %H:%M:%S}（北京时间）")
+        ok = run_once()
+        if ok is None:
+            break
+        all_ok = ok and all_ok
+        next_at = start + n * interval + random.uniform(-20, 20)
+        if not LOOP_MINUTES or next_at - start > LOOP_MINUTES * 60:
+            break
+        time.sleep(max(5.0, next_at - time.monotonic()))
+    return all_ok
 
 
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else "check"
+    if mode == "check":
+        sys.exit(0 if run_loop() else 1)
     customers = load_customers()
 
     if mode == "list":
@@ -750,7 +868,7 @@ def main():
             log(f"  {h['cat']} {h.get('code', '')} {h['time']} {h['price']} NOK {h.get('label', '')}")
         return
 
-    check(customers)
+    sys.exit(f"不认识的命令：{mode}")
 
 
 if __name__ == "__main__":
