@@ -1,5 +1,7 @@
 """Pure policy and local file guards. No network, credentials or monitor imports."""
+import datetime as dt
 import json
+import re
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -113,3 +115,27 @@ class StateReader:
             log("[state] 启动未找到缓存，可能是首次运行或记录已丢失，可能重复提醒")
             return checked_state(None, allow_new=True)
         return checked_state(raw)
+
+
+def owner_channels(sender):
+    """Never take a recipient from an order, a notification list, or a fallback channel."""
+    if not isinstance(sender, str) or len(sender) > 254:
+        return {}
+    local, _, domain = sender.partition("@")
+    if (not re.fullmatch(r"[a-zA-Z0-9_+.-]{1,64}", local)
+            or local.startswith(".") or local.endswith(".") or ".." in local):
+        return {}
+    label = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
+    if not re.fullmatch(rf"{label}(?:\.{label})+", domain):
+        return {}
+    return {"email": [sender]}
+
+
+def record_round(state, now, interval_minutes):
+    """Report a gap once when the next active round starts, not as an in-outage alarm."""
+    previous = state.get("last_active_round")
+    state["last_active_round"] = now.isoformat(timespec="seconds")
+    if not previous:
+        return False
+    elapsed = (now - dt.datetime.fromisoformat(previous)).total_seconds()
+    return elapsed >= max(15, 3 * interval_minutes) * 60

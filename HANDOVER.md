@@ -14,17 +14,17 @@
 |---|---|
 | 运行位置 | GitHub Actions，工作流 `.github/workflows/monitor.yml`（显示名“挪威邮轮余票监控”）。公开仓库 Actions 分钟不限，所以**不要转私有**（用户已决定保持公开） |
 | 查询频率 | 每次运行在内部循环约 115 分钟，每 5 分钟查一次（仓库 Variable `CHECK_INTERVAL_MIN` 可改）；cron `7,37 * * * *` 每 30 分钟启动一次只是“接力”，`concurrency` 让新一段排队，不能保证无空档，见 [安全说明](SAFETY.md) |
-| 定时开关 | `monitor.yml` 里 `schedule:` 两行**目前是注释掉的**。只有用户明确说“客户已付款，开始监控”才取消注释 |
+| 定时开关 | 查看 `main` 上 `monitor.yml` 的有效 `schedule` 并核实运行记录；不要凭文档推断是否启用 |
 | 海达路德接口 | `POST https://www.hurtigruten.com/nellie-coastal-v2/api/availability`（无需登录） |
 | Havila 接口 | `POST https://prod.havilavoyages.com/touchhvl/rest/availability/pkgs?locale=en_GB`（无需登录） |
 | 浏览器兜底 | 若官网拦截 GitHub 服务器，在仓库 Variables 设 `USE_BROWSER=true` 改用 Playwright。目前两家直连都正常，不需要 |
-| 提醒记录 | 存在 Actions 缓存（`state/`），不提交到仓库；同一舱位只提醒一次，降价再提醒 |
+| 提醒记录 | 加密存在 Actions 缓存（`state/`），迁移及回退见 SAFETY.md，不提交到仓库；同一舱位只提醒一次，降价再提醒 |
 | 保活 | 定时运行时每天提交一次 `heartbeat.txt`，防止公开仓库 60 天无提交被 GitHub 停掉定时任务 |
 
 ### 需要的 Secrets（用户已配好，不要动）
 - `SMTP_USER` / `SMTP_PASS`：用户的 Gmail 和应用专用密码，所有邮件都从这里发。
 - `SMTP_HOST` / `SMTP_PORT`：可选，默认 Gmail 465。
-- `ADMIN_NOTIFY`：可选，**目前为空**（用户说“微信先不要”），管理员告警和日报都发到 `SMTP_USER` 这个 Gmail。
+- 故障、恢复、间隔异常和日报只允许发到 `SMTP_USER` 单一邮箱；`ADMIN_NOTIFY` 仍用于原有的管理员备份、导出及手动测试，不影响客户通知。
 - `CUSTOMERS_JSON`：旧办法，已不用（现在用 `customers.enc`，见下）。
 
 ## 3. 客户资料怎么存（重要）
@@ -81,7 +81,7 @@ Actions 每轮 git fetch main，拿最新 customers.enc，用私钥解密
 ## 5. 发给客户的邮件
 标题开头即状态，客户在微信“QQ邮箱提醒”的推送栏一眼能看到：
 - 📌已开始监控｜… ：首次进入监控时发
-- ⏳暂无余票·监控中｜… 已查N次 / ✅现在有余票｜… ：按 `report_hours` 定时报告，默认夜里 23–8 点不发，允许按客户关闭勿扰
+- ⏳暂无余票·监控中｜… 已查N次 / ✅现在有余票｜… ：按 `report_hours` 定时报告，夜里 23–8 点不发
 - 🎉有票！快去订｜… ：一有新余票立刻发，附官网搜索页和填写步骤（官网搜索结果没有 URL 参数，无法深链到具体航次）
 - 🔚监控已结束｜… ：暂停或过期时发一次
 

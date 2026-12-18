@@ -1,0 +1,138 @@
+import ast
+import datetime as dt
+import json
+import os
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from checkpoints import Checkpoints, MAGIC
+from safety import owner_channels, record_round
+from watchdog import assess
+
+
+class OwnerTests(unittest.TestCase):
+    def test_fixed_address(self):
+        owner = "owner@example.invalid"
+        with patch.dict(os.environ, {"ADMIN_NOTIFY": '{"email": ["other@example.invalid"]}'}):
+            self.assertEqual(owner_channels(owner), {"email": [owner]})
+
+    def test_no_fallback(self):
+        for value in (None, "", [], "invalid", "a@b.test,b@c.test", "a@b.test;b@c.test",
+                      "a@b.test\nBcc: other@c.test", "name <x@example.org>", "a@b.test\n"):
+            self.assertEqual(owner_channels(value), {})
+
+    def test_wiring(self):
+        # Check the production route without importing any notifier or making network calls.
+        path = Path(__file__).resolve().parents[1] / "monitor.py"
+        funcs = {n.name: n for n in ast.parse(path.read_text(encoding="utf-8")).body
+                 if isinstance(n, ast.FunctionDef)}
+        guard = funcs["service_alert"]
+        self.assertEqual([arg.arg for arg in guard.args.args], ["title", "body"])
+        self.assertIn("owner_channels(os.environ.get('SMTP_USER'))", ast.unparse(guard))
+        self.assertNotIn("admin_channels", ast.unparse(guard))
+        for name in ("check", "run_loop", "daily_report", "crash_alert"):
+            code = ast.unparse(funcs[name])
+            self.assertIn("service_alert(", code)
+            self.assertNotIn("admin_channels(", code)
+
+    def test_gap_and_recovery(self):
+        now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+        state = {}
+        self.assertFalse(record_round(state, now, 5))
+        self.assertTrue(record_round(state, now + dt.timedelta(minutes=15), 5))
+        self.assertFalse(record_round(state, now + dt.timedelta(minutes=20), 5))
+        self.assertFalse(record_round(state, now + dt.timedelta(minutes=40), 20))
+
+
+class CheckpointTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "sample"
+        self.db = Path(folder.name) / "durable.db"
+        self.key = os.urandom(32)
+        self.state = {"customers": {"fixture-only": {"seen": {"abc": 1}}}}
+        self.path.write_text(json.dumps(self.state), encoding="utf-8")
+
+    def test_migrate_and_restart(self):
+        self.assertEqual(Checkpoints(self.key).read(self.path, self.fail), self.state)
+        raw = self.path.read_bytes()
+        self.assertTrue(raw.startswith(MAGIC))
+        self.assertNotIn(b"fixture-only", raw)
+        self.assertEqual(Checkpoints(self.key).read(self.path, self.fail), self.state)
+
+    def test_wrong_key_and_tampering(self):
+        Checkpoints(self.key).read(self.path, self.fail)
+        raw = self.path.read_bytes()
+        with self.assertRaises(ValueError):
+            Checkpoints(os.urandom(32)).read(self.path, self.fail)
+        self.assertEqual(self.path.read_bytes(), raw)
+        self.path.write_bytes(raw[:-1])
+        with self.assertRaises(ValueError):
+            Checkpoints(self.key).read(self.path, self.fail)
+
+    def test_cache_loss_requires_restart(self):
+        store = Checkpoints(self.key)
+        store.read(self.path, self.fail)
+        self.path.unlink()
+        with self.assertRaises(ValueError):
+            store.read(self.path, self.fail)
+        with self.assertRaises(ValueError):
+            store.save(self.path, self.state)
+
+    def test_migrate_and_restore_database(self):
+        Checkpoints(self.key).read(self.path, self.fail)
+        store = Checkpoints(self.key, self.db)
+        self.assertEqual(store.read(self.path, self.fail), self.state)
+        self.state["n"] = 3
+        store.save(self.path, self.state)
+        self.path.unlink()
+        self.assertNotIn(b"fixture-only", self.db.read_bytes())
+        self.assertEqual(Checkpoints(self.key, self.db).read(self.path, self.fail), self.state)
+
+    def test_stale_writer(self):
+        first, second = Checkpoints(self.key, self.db), Checkpoints(self.key, self.db)
+        first.read(self.path, self.fail)
+        second.read(self.path, self.fail)
+        first.save(self.path, {"customers": {}, "n": 2})
+        with self.assertRaises(ValueError):
+            second.save(self.path, self.state)
+        self.assertEqual(Checkpoints(self.key, self.db).read(self.path, self.fail)["n"], 2)
+
+    def test_broken_database_never_overwritten(self):
+        self.db.write_bytes(b"bad")
+        with self.assertRaises(sqlite3.DatabaseError):
+            Checkpoints(self.key, self.db).read(self.path, self.fail)
+        self.assertEqual(self.db.read_bytes(), b"bad")
+
+    def test_no_blank_database(self):
+        self.path.unlink()
+        with self.assertRaises(ValueError):
+            Checkpoints(self.key, self.db).read(self.path, self.fail)
+        self.assertFalse(self.db.exists())
+
+
+class WatchdogTests(unittest.TestCase):
+    def setUp(self):
+        self.now = dt.datetime.now(dt.timezone.utc)
+        self.run_info = {"event": "schedule", "head_branch": "main", "status": "completed",
+                         "updated_at": self.now.isoformat(), "conclusion": "success"}
+
+    def test_manual_or_queued_not_proof(self):
+        self.assertEqual(assess([{**self.run_info, "event": "workflow_dispatch"},
+                                 {**self.run_info, "status": "queued"}], self.now)[0], 2)
+
+    def test_active_manual_cannot_prove_schedule(self):
+        manual = {**self.run_info, "event": "workflow_dispatch", "status": "in_progress"}
+        self.assertEqual(assess([manual, self.run_info], self.now + dt.timedelta(hours=2))[0], 2)
+
+    def test_gap(self):
+        self.assertEqual(assess([self.run_info], self.now)[0], 0)
+        later = self.now + dt.timedelta(minutes=16)
+        self.assertEqual(assess([self.run_info], later)[0], 1)
+        running = {**self.run_info, "status": "in_progress", "run_started_at": self.now.isoformat()}
+        self.assertEqual(assess([running, self.run_info], later)[0], 0)
+        self.assertEqual(assess([running], self.now + dt.timedelta(hours=3))[0], 1)

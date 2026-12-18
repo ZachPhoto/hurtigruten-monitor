@@ -12,11 +12,11 @@
 客户明文不进仓库。优先读取 customers.enc，旧配置只作兼容。
 格式见 customers.example.json。
 
-用法：
+用法（隐私更新：list 现在只显示汇总数量，覆盖下方旧版说明）：
   python monitor.py check              正常查询一次
   python monitor.py test-notify C001   给某个客户的所有渠道发一条测试提醒
   python monitor.py test-notify admin  给管理员渠道发一条测试提醒
-  python monitor.py list               仅输出汇总数量
+  python monitor.py list               列出客户（只打印编号和行程，不打印联系方式）
   python monitor.py selftest [参数]    用一个内置示例行程查一次官网，确认接口还能用（不发任何提醒）
                                        参数如 2027-02-07、BGO-TRD@2027-01-20、havila:TOS-SVJ@2027-01-11
 """
@@ -35,9 +35,10 @@ from email.mime.text import MIMEText
 from email.utils import formatdate
 from pathlib import Path
 
-import requests
+from safety import (StateReader, atomic_write, checked_state, complete, owner_channels,
+                    record_round, report_subject, validate_ids)
 
-from safety import StateReader, atomic_write, checked_state, complete, report_subject, validate_ids
+import requests
 
 HERE = Path(__file__).resolve().parent
 STATE_FILE = Path(os.environ.get("STATE_FILE") or HERE / "state" / "state.json")
@@ -633,6 +634,18 @@ def admin_channels():
     return {"email": [os.environ["SMTP_USER"]]} if os.environ.get("SMTP_USER") else {}
 
 
+def service_alert(title, body):
+    """One fixed destination. Deliberately accepts no customer or recipient argument."""
+    channels = owner_channels(os.environ.get("SMTP_USER"))
+    if not channels:
+        log("[admin] 无有效的单一发信邮箱，预警未发出，不转发")
+        return False, ["管理员邮箱不可用"]
+    sent, errors = notify("admin", channels, title, body)
+    if not sent:
+        log("[admin] 预警发送失败，不转发")
+    return sent, errors
+
+
 def describe(hits, adults):
     lines = []
     for h in hits:
@@ -696,22 +709,35 @@ class StateError(RuntimeError):
 
 
 _state_reader = StateReader()
+_checkpoints = None
+
+
+def _protected_state():
+    global _checkpoints
+    if _checkpoints is None:
+        from checkpoints import Checkpoints
+        _checkpoints = Checkpoints(bytes(_private_key()), os.environ.get("MONITOR_STATE_DB"))
+    return _checkpoints
 
 
 def load_state():
     try:
-        # Keep the current cache layout. No workflow input distinguishes a first run from eviction.
+        if IN_ACTIONS or os.environ.get("MONITOR_STATE_DB"):
+            return _protected_state().read(STATE_FILE, log)
         return _state_reader.read(STATE_FILE, log)
-    except (OSError, ValueError) as exc:
+    except Exception as exc:
         raise StateError("提醒状态读取失败，未重置") from exc
 
 
 def save_state(state):
     try:
+        if IN_ACTIONS or os.environ.get("MONITOR_STATE_DB"):
+            _protected_state().save(STATE_FILE, state)
+            return
         raw = json.dumps(state, ensure_ascii=False).encode("utf-8")
         checked_state(raw)
         atomic_write(STATE_FILE, raw)
-    except (OSError, ValueError, TypeError) as exc:
+    except Exception as exc:
         raise StateError("无法安全写入状态") from exc
 
 
@@ -873,7 +899,7 @@ def daily_report(state, customers, active, failed):
         st = cst.get(c["id"], {})
         status = "本轮结果不完整" if not complete(c["operators"], failed) else "本轮覆盖完整"
         lines.append(f"  {c['id']}：{status}，累计已提醒 {st.get('alerts', 0)} 次")
-    ok, _ = notify("admin", admin_channels(), report_subject(failed, warning), "\n".join(lines))
+    ok, _ = service_alert(report_subject(failed, warning), "\n".join(lines))
     if ok:
         state["last_report"] = now.date().isoformat()
         state["last_report_at"] = now.isoformat(timespec="seconds")
@@ -895,9 +921,14 @@ def check(customers):
             if ok:
                 st["welcomed"] = None  # 以后恢复监控会重新发确认
     if not active:
+        state.pop("last_active_round", None)
         state.pop("crash_streak", None)
         save_state(state)
         return None  # 没有要监控的客户：循环也不用继续了
+
+    if record_round(state, dt.datetime.now(dt.timezone.utc), CHECK_INTERVAL_MIN):
+        service_alert("【监控间隔异常】已重新开始检查",
+                      "两轮检查之间出现较长空档，期间余票情况未知。请核查任务调度和运行记录。")
 
     # 两家公司分开查、分开记失败次数：一家官网出问题不影响另一家的客户
     voyages, failed = {}, set()
@@ -915,15 +946,15 @@ def check(customers):
             n = state[key]
             log(f"[{op}] 查询失败（连续第 {n} 次）：{type(e).__name__}")
             if n == FAIL_ALERT_AFTER or (n > FAIL_ALERT_AFTER and (n - FAIL_ALERT_AFTER) % FAIL_ALERT_EVERY == 0):
-                notify("admin", admin_channels(), f"【监控异常】{OPERATORS[op]} 连续 {n} 次查询失败",
-                       f"最近一次错误：{e}\n\n可能是官网改版或限流。检查 GitHub Actions 日志。")
+                service_alert(f"【监控异常】{OPERATORS[op]} 连续 {n} 次查询失败",
+                              f"错误类别：{type(e).__name__}。请检查运行记录。")
             continue
         finally:
             f.close()
         log(f"[{op}] 本轮请求官网 {f.requests_made} 次")
         if state.get(key, 0) >= FAIL_ALERT_AFTER:
-            notify("admin", admin_channels(), f"【监控恢复】{OPERATORS[op]} 查询已恢复正常",
-                   f"之前连续失败 {state[key]} 次，现已恢复。")
+            service_alert(f"【监控恢复】{OPERATORS[op]} 查询已恢复正常",
+                          f"之前连续失败 {state[key]} 次，现已恢复。")
         state[key] = 0
     if failed and not voyages:
         state.pop("crash_streak", None)
@@ -965,8 +996,8 @@ def check(customers):
                     st["alerts"] += 1
                     st["last_alert"] = checked_at
                 else:
-                    notify("admin", admin_channels(), f"【发送失败】客户 {cid} 有票但提醒没发出去",
-                           "失败渠道：" + "; ".join(errors) + "\n\n" + body)
+                    service_alert("【发送失败】有余票提醒未能送达",
+                                  "失败渠道：" + "; ".join(errors) + "。下一轮将重新检查。")
         # 没送达就不记为“已提醒”，下一轮重试
         if delivered:
             # 这轮查询失败的公司，保留它之前的记录，免得恢复后重复提醒
@@ -996,8 +1027,8 @@ def crash_alert(e):
     n = state["crash_streak"] = state.get("crash_streak", 0) + 1
     if n == 1 or n % FAIL_ALERT_EVERY == 0:
         try:
-            notify("admin", admin_channels(), f"【监控异常】程序出错（连续 {n} 次）",
-                   f"{type(e).__name__}: {e}\n\n监控这几轮没有正常工作，请看 GitHub Actions 日志。")
+            service_alert(f"【监控异常】程序出错（连续 {n} 次）",
+                          f"{type(e).__name__}：监控这几轮没有正常工作，请看 GitHub Actions 日志。")
         except Exception as e2:  # noqa: BLE001
             log(f"告警也发不出去：{type(e2).__name__}")
     save_state(state)
@@ -1030,8 +1061,8 @@ def run_loop():
         except StateError:
             log("[state] 状态不可用，已停止；请检查缓存与磁盘，勿直接重置")
             try:
-                sent, _ = notify("admin", admin_channels(), "【监控停止】提醒状态异常",
-                                 "未能读取或写入提醒记录。请先核对缓存、磁盘及备份。")
+                sent, _ = service_alert("【监控停止】提醒状态异常",
+                                        "未能读取或写入提醒记录。请先核对缓存、磁盘及备份。")
                 if not sent:
                     log("[state] 管理员告警未发出")
             except Exception:
