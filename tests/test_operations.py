@@ -84,7 +84,8 @@ class OwnerTests(unittest.TestCase):
                     prefix = first.value
                     self.assertIsNotNone(operational_message("admin", prefix))
                     alarms.append(prefix)
-        self.assertEqual(len(alarms), 4)
+        self.assertEqual(len(alarms), 3)
+        self.assertIn("service_alert('【发送失败】", ast.unparse(funcs["check"]))
 
     def test_legacy_alarm_privacy(self):
         title, body = operational_message("admin", "【发送失败】客户 fixture 未收到提醒")
@@ -103,11 +104,10 @@ class OwnerTests(unittest.TestCase):
         funcs = {n.name: n for n in ast.parse(path.read_text(encoding="utf-8")).body
                  if isinstance(n, ast.FunctionDef)}
         check = ast.unparse(funcs["check"])
-        if "alarm_text" in funcs:  # The upstream plain-text update adds the short alert.
-            self.assertIn("notify(cid, c.get('notify', {}), *alarm_text(c, new))", check)
-            self.assertLess(check.index("alarm_text(c, new)"), check.index("alert_text(c, new)"))
-        self.assertIn("delivered, errors = notify(cid, c.get('notify', {}), title, body)", check)
-        self.assertLess(check.index("if delivered:"), check.index("st['alerts'] += 1"))
+        self.assertIn("alarm_text(c, offers) if leg == 'short' else alert_text(c, offers)", check)
+        self.assertIn("notify(cid, channel, *message)", check)
+        self.assertIn("deliver_pending(st, latest, targets, send_part", check)
+        self.assertNotIn("notify('admin', alert_channels(), '【发送失败】", check)
 
     def test_gap_and_recovery(self):
         now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
