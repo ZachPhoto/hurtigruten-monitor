@@ -19,6 +19,7 @@
   python monitor.py test-notify C001   给某个客户的所有渠道发一条测试提醒
   python monitor.py test-notify admin  给管理员渠道发一条测试提醒
   python monitor.py list               列出客户（只打印编号和行程，不打印联系方式）
+  python monitor.py preview-mail [C001]  用编的余票把“有票提醒”和“监控报告”的 HTML 版发到管理员邮箱看效果
   python monitor.py selftest [参数]    用一个内置示例行程查一次官网，确认接口还能用（不发任何提醒）
                                        参数如 2027-02-07、BGO-TRD@2027-01-20、havila:TOS-SVJ@2027-01-11
 """
@@ -33,11 +34,14 @@ import ssl
 import subprocess
 import sys
 import time
+from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formatdate
 from pathlib import Path
 
 import requests
+
+import html_mail
 
 HERE = Path(__file__).resolve().parent
 STATE_FILE = Path(os.environ.get("STATE_FILE") or HERE / "state" / "state.json")
@@ -533,12 +537,17 @@ def hit_key(h):
 
 # ---------------------------------------------------------------- 通知渠道
 
-def send_mail(to, subject, body):
+def send_mail(to, subject, body, html=None):
     host = os.environ.get("SMTP_HOST") or "smtp.gmail.com"
     port = int(os.environ.get("SMTP_PORT") or "465")
     user = os.environ["SMTP_USER"]
     pwd = os.environ["SMTP_PASS"].replace(" ", "")
-    msg = MIMEText(body, "plain", "utf-8")
+    if html:  # HTML 版 + 纯文本备选：看不了 HTML 的邮箱自动显示纯文本
+        msg = MIMEMultipart("alternative")
+        msg.attach(MIMEText(body, "plain", "utf-8"))
+        msg.attach(MIMEText(html, "html", "utf-8"))
+    else:
+        msg = MIMEText(body, "plain", "utf-8")
     msg["Subject"] = subject
     msg["From"] = user
     msg["To"] = ", ".join(to)
@@ -587,11 +596,11 @@ def send_wecom(key_or_url, title, body):
         raise RuntimeError(f"企业微信返回 errcode={r.json().get('errcode')}")
 
 
-def notify(who, channels, title, body):
+def notify(who, channels, title, body, html=None):
     """发到所有配置的渠道。某个渠道失败不影响其他渠道；至少一个成功才算送达。"""
     ok, errors = 0, []
     senders = {
-        "email": lambda v: send_mail(v if isinstance(v, list) else [v], title, body),
+        "email": lambda v: send_mail(v if isinstance(v, list) else [v], title, body, html),
         "serverchan": lambda v: send_serverchan(v, title, body),
         "pushplus": lambda v: send_pushplus(v, title, body),
         "wecom": lambda v: send_wecom(v, title, body),
@@ -664,6 +673,64 @@ def booking_steps(hits, c):
     return "\n\n".join(out)
 
 
+def _hit_route(c, h):
+    return next((r for r in c["routes"] if zh_short(r) == h.get("zh")), c["routes"][0])
+
+
+def _md_zh(day):
+    """2027-02-09 -> 2月9日"""
+    return f"{int(day[5:7])}月{int(day[8:10])}日"
+
+
+def _offers(c, hits, limit=6):
+    """把可订舱位整理成 HTML 卡片要的数据（最多 limit 张，其余只报个数）。"""
+    out = []
+    for h in hits[:limit]:
+        op = h.get("op", "hurtigruten")
+        r = _hit_route(c, h)
+        frm, to = PORTS.get(r["from"], (r["from"],))[0], PORTS.get(r["to"], (r["to"],))[0]
+        d = dt.date.fromisoformat(h["date"]).strftime("%d/%m/%Y")
+        name = (h.get("label") or CATEGORY_INFO.get(h["cat"], (h["cat"],))[0]).split("（")[0]
+        tags = [("无床位" if h["cat"] == "DECK" else "无窗" if h["cat"] == "PolarInside" else "有窗", False)]
+        arrive = (h.get("arrive") or "").split(" ")[-1]
+        tags.append((f"{h['time']} → {arrive}" if arrive else f"{h['time']} 出发", False))
+        if len(c["routes"]) > 1 or len(c["dates"]) > 1:
+            tags.append((f"{zh_short(r)} {_md_zh(h['date'])}", False))
+        if h.get("left") and h["left"] <= 5:
+            tags.append((f"仅剩 {h['left']} 间", True))
+        if op == "havila":
+            url, button = HAVILA_BOOK_PAGE, "去 Havila 官网预订"
+            steps = f"点 Book → From {frm} → To {to} → {d}，{c['adults']} Adults → Search，找 {h['time']} 那班"
+        else:
+            url, button = SEARCH_PAGE, "去海达路德官网预订"
+            lug = "选不要舱位（大厅座位）" if h["cat"] == "DECK" else "选要舱位"
+            steps = (f"Fra havn 选 {frm} → Til havn 选 {to} → Avreise 选 {d} → {lug} → "
+                     f"Voksne 填 {c['adults']} → 查看价格，找 {h['time']} 那班")
+        op_name = {"hurtigruten": "海达路德", "havila": "Havila"}[op]
+        out.append({"op_line": f"{op_name} · {h.get('ship', '')}".upper().strip(" ·"),
+                    "name": name, "price": f"{h['price']}" if h.get("price") is not None else "—",
+                    "tags": tags, "url": url, "button": button, "steps": steps})
+    return out, max(0, len(hits) - limit)
+
+
+def alert_html(c, new, now=None):
+    now = now or dt.datetime.now(BEIJING)
+    best = new[0]
+    r = _hit_route(c, best)
+    zh = lambda code: PORTS.get(code, ("", code))[1].split("（")[0] or code  # noqa: E731
+    no = lambda code: PORTS.get(code, (code,))[0]  # noqa: E731
+    y, m, dd = best["date"].split("-")
+    offers, more = _offers(c, new)
+    tips = "".join(BOOKING_HELP[o][1] for o in OPERATORS if any(h.get("op", "hurtigruten") == o for h in new))
+    return html_mail.alert_html({
+        "route_from": zh(r["from"]), "route_from_no": no(r["from"]),
+        "route_to": zh(r["to"]), "route_to_no": no(r["to"]),
+        "when": f"{y}年{int(m)}月{int(dd)}日 {best['time']} 出发 · {c['adults']}位",
+        "found_at": f"{now:%H:%M}", "count": len(new), "offers": offers, "more": more,
+        "footer": tips,
+    })
+
+
 def alert_text(c, new):
     best = new[0]
     short = (best.get("label") or CATEGORY_INFO.get(best["cat"], (best["cat"],))[0]).split("（")[0]
@@ -676,7 +743,7 @@ def alert_text(c, new):
             f"\n\n监控到可订（{c['adults']} 人）：\n\n" + describe(new, c["adults"]) +
             "\n\n提示：" + tips +
             "\n\n—— 本提醒由余票监控自动发送，只提醒不下单，不保证一定能订到。")
-    return title, body
+    return title, body, alert_html(c, new)
 
 
 # ---------------------------------------------------------------- 状态
@@ -780,7 +847,35 @@ def customer_daily_text(c, st, hits, now):
             f"监控一切正常。\n\n" + _current_text(hits, c) +
             f"\n\n累计已发有票提醒 {st.get('alerts', 0)} 次。\n\n你的监控设置：\n" + _plan_text(c) +
             "\n\n—— 本服务只查询和提醒，不代下单，不保证一定能订到。")
-    return title, body
+    return title, body, report_html(c, st, hits, now)
+
+
+CAT_SHORT = {"PolarInside": "内舱", "PolarOutside": "外舱", "ArcticSuperior": "高级外舱",
+             "ExpeditionSuite": "套房", "DECK": "大厅座位"}
+
+
+def report_html(c, st, hits, now):
+    r0 = c["routes"][0]
+    more = f"等{len(c['routes'])}段" if len(c["routes"]) > 1 else ""
+    offers, extra = _offers(c, hits) if hits else ([], 0)
+    hours = report_hours(c)
+    quiet = f"（夜里 {QUIET_START}–{QUIET_END} 点不发）" if quiet_hours(c) else ""
+    return html_mail.report_html({
+        "number": st.get("reports", 0) + 1,
+        "headline": [f"官网现在有 {len(hits)} 项可订", "抓紧时间下单"] if hits else ["暂时还没有余票", "我们一直在帮你盯着"],
+        "route_line": f"{zh_short(r0).replace('→', ' → ')}{more} · " + "、".join(_md_zh(d) for d in c["dates"]),
+        "live": f"监控运行中 · {now.month}月{now.day}日 {now:%H:%M}",
+        "stats": [(str(st.get("checks", 0)), "本期查询次数"), (f"{CHECK_INTERVAL_MIN:g} 分钟", "查一次官网"),
+                  ("24 小时", "全天不停")],
+        "info": [("航线", "、".join(zh_short(r).replace("→", " → ") for r in c["routes"])),
+                 ("出发", "、".join(f"{d[:4]}年{_md_zh(d)}" for d in c["dates"])),
+                 ("邮轮", "、".join({"hurtigruten": "海达路德", "havila": "Havila"}[o] for o in c["operators"])),
+                 ("人数", f"{c['adults']} 人同住一间"),
+                 ("舱型", "、".join(CAT_SHORT.get(x, x) for x in c["categories"]))],
+        "offers": offers, "more": extra,
+        "next_text": (f"下一份报告约 {hours:g} 小时后送达{quiet}。" if hours else "")
+                     + "一有票，会立刻单独发一封红色提醒。",
+    })
 
 
 def end_text(c, paused):
@@ -803,6 +898,7 @@ def customer_notices(c, st, hits, now, daily):
     elif st.get("welcomed") and report_due(c, st, now):
         ok, _ = notify(c["id"], c.get("notify", {}), *customer_daily_text(c, st, hits, now))
         if ok:
+            st["reports"] = st.get("reports", 0) + 1  # 报告期数，HTML 报告里显示“第 N 期”
             st["last_report_at"] = now.isoformat(timespec="seconds")
             st["checks"] = 0
 
@@ -939,8 +1035,8 @@ def check(customers):
             if max_alerts and st["alerts"] >= max_alerts:
                 log(f"[{cid}] 已达提醒上限 {max_alerts} 次，不再发送")
             else:
-                title, body = alert_text(c, new)
-                delivered, errors = notify(cid, c.get("notify", {}), title, body)
+                title, body, html = alert_text(c, new)
+                delivered, errors = notify(cid, c.get("notify", {}), title, body, html)
                 if delivered:
                     st["alerts"] += 1
                     st["last_alert"] = state["last_ok"]
@@ -1054,6 +1150,33 @@ def main():
                             "这是一条测试消息。收到说明提醒渠道没问题，有票时会通过这里通知你。")
         log("测试消息已发送" if ok else f"测试失败：{errors}")
         sys.exit(0 if ok else 1)
+
+    if mode == "preview-mail":
+        # 用编的余票数据，把“有票提醒”和“监控报告”两封的 HTML 版发到管理员邮箱看效果（不发客户）
+        target = sys.argv[2] if len(sys.argv) > 2 else "admin"
+        match = [c for c in customers if c["id"] == target]
+        c = dict(match[0]) if match else {
+            "id": "SAMPLE", "operators": ["hurtigruten", "havila"], "routes": [{"from": "TOS", "to": "SVJ"}],
+            "dates": [(dt.date.today() + dt.timedelta(days=50)).isoformat()], "adults": 2,
+            "categories": DEFAULT_CATEGORIES, "report_hours": 6}
+        c.setdefault("expires", c["dates"][-1])
+        r, day = c["routes"][0], c["dates"][0]
+        zh = zh_short(r)
+        name = f"{PORTS.get(r['from'], (r['from'],))[0]}→{PORTS.get(r['to'], (r['to'],))[0]}"
+        hits = [{"op": "havila", "route": f"Havila {name}", "zh": zh, "date": day, "time": "01:30",
+                 "ship": "Havila Polaris", "arrive": f"{day} 18:15", "cat": "PolarInside", "code": "I2",
+                 "label": "内舱 Inside（无窗，最便宜的舱位）", "price": 1890, "left": 3},
+                {"op": "hurtigruten", "route": f"海达路德 {name}", "zh": zh, "date": day, "time": "01:30",
+                 "ship": "MS Richard With", "arrive": f"{day} 18:30", "cat": "PolarOutside", "price": 2350}]
+        hits = [h for h in hits if h["op"] in c["operators"]] or hits
+        now = dt.datetime.now(BEIJING)
+        ok1, e1 = notify("admin", admin_channels(), *[("【预览】" + x if i == 0 else x)
+                                                      for i, x in enumerate(alert_text(c, hits))])
+        ok2, e2 = notify("admin", admin_channels(), *[("【预览】" + x if i == 0 else x) for i, x in enumerate(
+            customer_daily_text(c, {"checks": 72, "alerts": 0, "reports": 2, "last_report_at": now.isoformat()},
+                                [], now))])
+        log("预览邮件已发到管理员邮箱" if ok1 and ok2 else f"预览发送失败：{e1 + e2}")
+        sys.exit(0 if ok1 and ok2 else 1)
 
     if mode == "selftest":
         # 参数可写：日期、航线（如 BGO-TRD）、或 航线@日期（如 BGO-TRD@2027-01-15）；
