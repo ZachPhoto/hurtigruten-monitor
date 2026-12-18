@@ -7,8 +7,8 @@
 ## 客户资料放在哪
 > 现在的做法：客户资料加密存在 `customers.enc`，接单用工作流“录入/修改客户”（`customers.yml`），任何 agent 都能做，详见 HANDOVER.md 第 4 节。下面是旧说明。
 
-客户的联系方式和行程**不放进仓库**（这是公开仓库，任何人都能看到文件和运行日志）：
-- 云端：GitHub Secret `CUSTOMERS_JSON`（加密存储，日志里自动打码）
+客户明文、行程、联系方式不得写入仓库、提交说明或公开日志。先看 [安全说明](SAFETY.md)。
+- 云端：以 `customers.enc` 为准。仅兼容旧部署的 `CUSTOMERS_JSON`。
 - 本地：`customers.json`（已在 `.gitignore` 里，不会被提交）
 
 格式见 [`customers.example.json`](customers.example.json)。每个客户：
@@ -101,10 +101,10 @@ Havila 用的是同一套代码（另有夏季的 `HJF` Hjørundfjorden，未收
 ## 需要的 Secrets（Settings → Secrets and variables → Actions）
 | 名称 | 说明 |
 |---|---|
-| `CUSTOMERS_JSON` | 客户列表（`manage.py push` 自动设置） |
+| `CUSTOMERS_JSON` | 旧版兼容，不用于更新清单 |
 | `SMTP_USER` / `SMTP_PASS` | 发件邮箱和 SMTP 授权码（用邮件渠道时需要） |
 | `SMTP_HOST` / `SMTP_PORT` | 可选，默认 `smtp.gmail.com` / `465` |
-| `ADMIN_NOTIFY` | 可选，你自己的告警渠道，格式同 `notify`，如 `{"serverchan":"SCT..."}`；不填就发到 `SMTP_USER` |
+| `ADMIN_NOTIFY` | 兼容原管理员私有备份、导出和测试。系统故障、恢复和日报仅向单独加密的管理员邮箱投递，无法投递时不转发。 |
 
 ## 给客户的邮件（让客户知道监控一直在跑）
 标题开头就是状态，手机推送下拉栏一眼能看出有没有票：
@@ -120,11 +120,14 @@ Havila 用的是同一套代码（另有夏季的 `HJF` Hjørundfjorden，未收
 
 ## 查询频率
 - 不靠 GitHub 定时准点：每次运行在里面循环查约 2 小时，每 5 分钟一次（仓库 Variables 里 `CHECK_INTERVAL_MIN` 可改）
-- 定时每 30 分钟启动一次只是接力：上一段还在跑时新的一段排队，上一段结束立刻接上；GitHub 晚了、漏了一两次都不会断档
+- 定时每 30 分钟启动一次只是接力：上一段还在跑时新的一段排队，调度延迟、漏跑或初始化耗时均可能造成空档
 - 公开仓库 Actions 分钟数不限，一直跑不花钱
 
 ## 异常告警
-- 每天北京时间 9 点后发一条【日报】给管理员：运行次数、两家接口对照查询结果、每个客户的状态。**哪天没收到日报，就是监控停了**
+
+> 自动预警和日报使用专用加密地址，不会采用旧版 `alerts.enc` 的回退地址。手动测试、订单备份和客户通知保持原有路由。
+
+- 每天北京时间 9 点后发一条【日报】给管理员：运行次数、两家接口对照查询结果、每个客户的状态。未收到日报请排查调度及邮件，不能据此区分故障来源
 - 官网返回格式变了（改版）也算查询失败，走下面的告警流程
 - 程序本身出错（比如客户资料写坏）→ 立刻告警，之后每 1.5 小时提醒一次
 - 两家分开查、分开计数：一家官网出问题不影响另一家的提醒
@@ -142,4 +145,4 @@ Havila 用的是同一套代码（另有夏季的 `HJF` Hjørundfjorden，未收
 - Havila：官网 Port-to-port 页面的 Book 按钮会打开订票系统 `prod.havilavoyages.com/touchhvl/`，
   监控调用它自己用的接口 `POST /touchhvl/rest/availability/pkgs`（不需要登录，价格按 NOK）。
   和海达路德一样，只返回还有可售舱位的航次，整班满了就不出现。
-同一舱位只提醒一次，价格降了会再提醒。提醒记录存在 Actions 缓存里，不提交到仓库。
+同一舱位只提醒一次，价格降了会再提醒。提醒记录在 Actions 中加密后写入缓存；迁移、持久存储选项和回退限制见 [安全说明](SAFETY.md)。

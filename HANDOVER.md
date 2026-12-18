@@ -13,18 +13,18 @@
 | 部分 | 说明 |
 |---|---|
 | 运行位置 | GitHub Actions，工作流 `.github/workflows/monitor.yml`（显示名“挪威邮轮余票监控”）。公开仓库 Actions 分钟不限，所以**不要转私有**（用户已决定保持公开） |
-| 查询频率 | 每次运行在内部循环约 115 分钟，每 5 分钟查一次（仓库 Variable `CHECK_INTERVAL_MIN` 可改）；cron `7,37 * * * *` 每 30 分钟启动一次只是“接力”，`concurrency` 让新一段排队，上一段结束立刻接上，不会断档 |
-| 定时开关 | `monitor.yml` 里 `schedule:` 两行**目前是注释掉的**。只有用户明确说“客户已付款，开始监控”才取消注释 |
+| 查询频率 | 每次运行在内部循环约 115 分钟，每 5 分钟查一次（仓库 Variable `CHECK_INTERVAL_MIN` 可改）；cron `7,37 * * * *` 每 30 分钟启动一次只是“接力”，`concurrency` 让新一段排队，不能保证无空档，见 [安全说明](SAFETY.md) |
+| 定时开关 | 查看 `main` 上 `monitor.yml` 的有效 `schedule` 并核实运行记录；不要凭文档推断是否启用 |
 | 海达路德接口 | `POST https://www.hurtigruten.com/nellie-coastal-v2/api/availability`（无需登录） |
 | Havila 接口 | `POST https://prod.havilavoyages.com/touchhvl/rest/availability/pkgs?locale=en_GB`（无需登录） |
 | 浏览器兜底 | 若官网拦截 GitHub 服务器，在仓库 Variables 设 `USE_BROWSER=true` 改用 Playwright。目前两家直连都正常，不需要 |
-| 提醒记录 | 存在 Actions 缓存（`state/`），不提交到仓库；同一舱位只提醒一次，降价再提醒 |
+| 提醒记录 | 加密存在 Actions 缓存（`state/`），迁移及回退见 SAFETY.md，不提交到仓库；同一舱位只提醒一次，降价再提醒 |
 | 保活 | 定时运行时每天提交一次 `heartbeat.txt`，防止公开仓库 60 天无提交被 GitHub 停掉定时任务 |
 
 ### 需要的 Secrets（用户已配好，不要动）
 - `SMTP_USER` / `SMTP_PASS`：用户的 Gmail 和应用专用密码，所有邮件都从这里发。
 - `SMTP_HOST` / `SMTP_PORT`：可选，默认 Gmail 465。
-- `ADMIN_NOTIFY`：可选，**目前为空**（用户说“微信先不要”），管理员告警和日报都发到 `SMTP_USER` 这个 Gmail。
+- 故障、恢复、间隔异常和日报只允许发到单独加密的管理员收件邮箱，不回退到发信邮箱；`ADMIN_NOTIFY` 仍用于原有的管理员备份、导出及手动测试，不影响客户通知。
 - `CUSTOMERS_JSON`：旧办法，已不用（现在用 `customers.enc`，见下）。
 
 ## 3. 客户资料怎么存（重要）
@@ -43,7 +43,7 @@ Actions 每轮 git fetch main，拿最新 customers.enc，用私钥解密
 - 旧做法留下的明文副本在用户 Claude 项目文件夹 `/mnt/project-files/hurtigruten-monitor-private/customers.json`，**可能已过期，不要再以它为准**，也不要用它覆盖 `customers.enc`。
 - 字段格式见 `customers.example.json` 和 README 的字段表。客户邮件相关字段：
   - `report_hours`：几小时发一次监控报告（默认 6；0 = 不发）。
-  - 夜间免打扰：北京时间 23:00–08:00 不发定时报告（有票提醒照发），环境变量 `QUIET_START` / `QUIET_END`。
+  - 夜间免打扰：`quiet_hours: false` 关闭勿扰；默认北京时间 23:00–08:00 不发定时报告（有票提醒照发），环境变量 `QUIET_START` / `QUIET_END`。
   - `paused: true` = 停止（客户订到/退款），`expires` 过期也自动停。
 - **换了 Gmail 应用密码后**（解密会失败并告警）：
   1. 手动运行 workflow，`mode=pubkey`，从日志 `PUBKEY=...` 拿新公钥；
@@ -68,8 +68,8 @@ Actions 每轮 git fetch main，拿最新 customers.enc，用私钥解密
 3. 加密并提交（二选一）：
    - **能调 GitHub 接口**（有 `gh` 或 `GH_TOKEN`）：`python manage.py order '<订单JSON>' --dispatch`。它会本地检查格式、用 `customers.pub` 加密，然后触发工作流 `customers.yml`（“录入/修改客户”）。不带 `--dispatch` 只打印加密串，可自己调 `POST repos/lukaphoto2024-alt/hurtigruten-monitor/actions/workflows/customers.yml/dispatches`，`inputs[order]=<加密串>`。
    - **只能提交代码/开 PR**：`python manage.py order '<订单JSON>' > orders/<时间戳>.enc`，开 PR。合并到 main 后工作流自动处理（合并前需用户确认）。
-4. 工作流在 Actions 里：解密订单 + 现有名单 → 合并 → 重新加密 → 直接提交 `customers.enc` 到 main（提交信息不含客户信息）→ 给新客户发【测试】邮件 → 把最新完整名单发到管理员邮箱备份 → 日志里打印打码后的客户概况。
-5. 看结果：`gh api 'repos/lukaphoto2024-alt/hurtigruten-monitor/actions/workflows/customers.yml/runs?per_page=1'`，`conclusion=success` 即完成；失败时日志第一行写明原因（订单有误时**不会改任何东西**）。新客户编号在日志“本次变更”里。
+4. 工作流在 Actions 里：解密订单 + 现有名单 → 合并 → 重新加密 → 直接提交 `customers.enc` 到 main（提交信息不含客户信息）→ 给新客户发【测试】邮件 → 把最新完整名单发到管理员邮箱备份 → 清单模式仅打印汇总数量。
+5. 看结果：`gh api 'repos/lukaphoto2024-alt/hurtigruten-monitor/actions/workflows/customers.yml/runs?per_page=1'`，`conclusion=success` 即完成；失败时日志第一行写明原因（订单有误时**不会改任何东西**）。公开日志只显示变更数量；编号以管理员私有记录为准。
 6. **客户付款前不要开监控**。用户说“已付款/开始监控”后：开 PR 取消注释 `monitor.yml` 的 `schedule` 两行，用户确认后合并。首次 check 会自动给客户发“📌已开始监控”。**注意：如果定时已经开着，录入的客户马上进入监控**并收到“📌已开始监控”；客户还没付款时就先用 `"paused": true` 录入，付款后再 `resume`。
 7. 客户订到后：`{"action": "pause", "id": "C00X"}`，客户会收到“🔚监控已结束”。没有任何活跃客户时，可以再把 `schedule` 注释掉。
 
@@ -91,7 +91,10 @@ Actions 每轮 git fetch main，拿最新 customers.enc，用私钥解密
 客户提醒渠道：**客户留 QQ 邮箱 + 在微信里开“QQ邮箱提醒”**。代码也支持 Server酱 / PushPlus / 企业微信，但用户决定不用。
 
 ## 6. 给管理员（用户）的
-- 每天北京时间 9 点后一封【日报】：运行次数、两家接口对照查询、每个客户状态。**哪天没收到日报 = 监控停了**。
+
+> 以本节为准：自动异常、恢复、发送失败、运行间隔预警及日报由专用加密地址接收，不沿用旧的渠道回退。`test-notify alerts` 仍是原来的手动测试，不能验证自动预警是否送达。`list` 已改为只输出汇总数量。
+
+- 每天北京时间 9 点后一封【日报】：运行次数、两家接口对照查询、每个客户状态。未收到日报要核查调度及邮件。
 - 某家连续 3 次查询失败、官网改版、程序出错、客户所有渠道都发送失败 → 立刻告警，之后每 1.5 小时提醒。
 
 ## 7. Actions 手动模式（workflow_dispatch）
