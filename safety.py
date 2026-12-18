@@ -160,3 +160,16 @@ def record_round(state, now, interval_minutes):
         return False
     elapsed = (now - dt.datetime.fromisoformat(previous)).total_seconds()
     return elapsed >= max(15, 3 * interval_minutes) * 60
+
+
+def operational_message(who, title):
+    """Map legacy automatic alarms to private notices, never forwarding a customer body."""
+    if who != "admin":
+        return None
+    if title.startswith("【监控异常】"):
+        return title, "检查未正常完成，请查看运行记录。未确认的结果不代表无票。"
+    if title.startswith("【监控恢复】"):
+        return title, "此前异常的查询已恢复。"
+    if title.startswith("【发送失败】"):
+        return "【发送失败】有余票提醒未能送达", "请核查发信服务。下一轮将重新检查。"
+    return None

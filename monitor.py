@@ -17,6 +17,7 @@
   python monitor.py test-notify C001   给某个客户的所有渠道发一条测试提醒
   python monitor.py test-notify admin  给管理员渠道发一条测试提醒
   python monitor.py list               列出客户（只打印编号和行程，不打印联系方式）
+  python monitor.py preview-mail [C001]  用编的余票把“有票报警+详情”和“监控报告”发到管理员邮箱看效果
   python monitor.py selftest [参数]    用一个内置示例行程查一次官网，确认接口还能用（不发任何提醒）
                                        参数如 2027-02-07、BGO-TRD@2027-01-20、havila:TOS-SVJ@2027-01-11
 """
@@ -35,10 +36,12 @@ from email.mime.text import MIMEText
 from email.utils import formatdate
 from pathlib import Path
 
-from safety import (StateReader, alert_channels, atomic_write, checked_state, complete,
+from safety import (StateReader, alert_channels as pinned_alert_channels, atomic_write,
+                    checked_state, complete, operational_message,
                     record_round, report_subject, validate_ids)
 
 import requests
+
 
 HERE = Path(__file__).resolve().parent
 STATE_FILE = Path(os.environ.get("STATE_FILE") or HERE / "state" / "state.json")
@@ -547,6 +550,7 @@ def send_mail(to, subject, body):
     port = int(os.environ.get("SMTP_PORT") or "465")
     user = os.environ["SMTP_USER"]
     pwd = os.environ["SMTP_PASS"].replace(" ", "")
+    # 只发纯文字：实测 HTML 邮件在微信“QQ邮箱提醒”里不弹通知（2026-12-18）
     msg = MIMEText(body, "plain", "utf-8")
     msg["Subject"] = subject
     msg["From"] = user
@@ -596,7 +600,29 @@ def send_wecom(key_or_url, title, body):
         raise RuntimeError(f"企业微信返回 errcode={r.json().get('errcode')}")
 
 
+def service_alert(title, body):
+    """One fixed destination. Deliberately accepts no customer or recipient argument."""
+    channels = pinned_alert_channels(_private_key)
+    if not channels:
+        log("[admin] 专用收件地址不可用，预警未发出，不转发")
+        return False, ["管理员邮箱不可用"]
+    mask(channels["email"][0])
+    sent, errors = _deliver("admin", channels, title, body)
+    if not sent:
+        log("[admin] 预警发送失败，不转发")
+    return sent, errors
+
+
 def notify(who, channels, title, body):
+    # Existing alarm producers also pass legacy channel lists. Never propagate those
+    # lists, exception strings or booking details across the system-alert boundary.
+    notice = operational_message(who, title)
+    if notice is not None:
+        return service_alert(*notice)
+    return _deliver(who, channels, title, body)
+
+
+def _deliver(who, channels, title, body):
     """发到所有配置的渠道。某个渠道失败不影响其他渠道；至少一个成功才算送达。"""
     if IN_ACTIONS and who != "admin":
         who = "client"
@@ -632,19 +658,6 @@ def admin_channels():
             mask(v)
         return ch
     return {"email": [os.environ["SMTP_USER"]]} if os.environ.get("SMTP_USER") else {}
-
-
-def service_alert(title, body):
-    """One fixed destination. Deliberately accepts no customer or recipient argument."""
-    channels = alert_channels(_private_key)
-    if not channels:
-        log("[admin] 专用收件地址不可用，预警未发出，不转发")
-        return False, ["管理员邮箱不可用"]
-    mask(channels["email"][0])
-    sent, errors = notify("admin", channels, title, body)
-    if not sent:
-        log("[admin] 预警发送失败，不转发")
-    return sent, errors
 
 
 def describe(hits, adults):
@@ -947,15 +960,15 @@ def check(customers):
             n = state[key]
             log(f"[{op}] 查询失败（连续第 {n} 次）：{type(e).__name__}")
             if n == FAIL_ALERT_AFTER or (n > FAIL_ALERT_AFTER and (n - FAIL_ALERT_AFTER) % FAIL_ALERT_EVERY == 0):
-                service_alert(f"【监控异常】{OPERATORS[op]} 连续 {n} 次查询失败",
-                              f"错误类别：{type(e).__name__}。请检查运行记录。")
+                notify("admin", admin_channels(), f"【监控异常】{OPERATORS[op]} 连续 {n} 次查询失败",
+                       f"最近一次错误：{e}\n\n可能是官网改版或限流。检查 GitHub Actions 日志。")
             continue
         finally:
             f.close()
         log(f"[{op}] 本轮请求官网 {f.requests_made} 次")
         if state.get(key, 0) >= FAIL_ALERT_AFTER:
-            service_alert(f"【监控恢复】{OPERATORS[op]} 查询已恢复正常",
-                          f"之前连续失败 {state[key]} 次，现已恢复。")
+            notify("admin", admin_channels(), f"【监控恢复】{OPERATORS[op]} 查询已恢复正常",
+                   f"之前连续失败 {state[key]} 次，现已恢复。")
         state[key] = 0
     if failed and not voyages:
         state.pop("crash_streak", None)
@@ -997,8 +1010,8 @@ def check(customers):
                     st["alerts"] += 1
                     st["last_alert"] = checked_at
                 else:
-                    service_alert("【发送失败】有余票提醒未能送达",
-                                  "失败渠道：" + "; ".join(errors) + "。下一轮将重新检查。")
+                    notify("admin", admin_channels(), f"【发送失败】客户 {cid} 有票但提醒没发出去",
+                           "失败渠道：" + "; ".join(errors) + "\n\n" + body)
         # 没送达就不记为“已提醒”，下一轮重试
         if delivered:
             # 这轮查询失败的公司，保留它之前的记录，免得恢复后重复提醒
@@ -1028,8 +1041,8 @@ def crash_alert(e):
     n = state["crash_streak"] = state.get("crash_streak", 0) + 1
     if n == 1 or n % FAIL_ALERT_EVERY == 0:
         try:
-            service_alert(f"【监控异常】程序出错（连续 {n} 次）",
-                          f"{type(e).__name__}：监控这几轮没有正常工作，请看 GitHub Actions 日志。")
+            notify("admin", admin_channels(), f"【监控异常】程序出错（连续 {n} 次）",
+                   f"{type(e).__name__}: {e}\n\n监控这几轮没有正常工作，请看 GitHub Actions 日志。")
         except Exception as e2:  # noqa: BLE001
             log(f"告警也发不出去：{type(e2).__name__}")
     save_state(state)

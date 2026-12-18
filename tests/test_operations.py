@@ -12,7 +12,7 @@ from unittest.mock import patch
 from checkpoints import Checkpoints, MAGIC
 from nacl.public import PrivateKey, SealedBox
 
-from safety import alert_channels, owner_channels, record_round
+from safety import alert_channels, operational_message, owner_channels, record_round
 from watchdog import assess
 
 
@@ -58,13 +58,56 @@ class OwnerTests(unittest.TestCase):
                  if isinstance(n, ast.FunctionDef)}
         guard = funcs["service_alert"]
         self.assertEqual([arg.arg for arg in guard.args.args], ["title", "body"])
-        self.assertIn("alert_channels(_private_key)", ast.unparse(guard))
+        self.assertIn("pinned_alert_channels(_private_key)", ast.unparse(guard))
         self.assertNotIn("SMTP_USER", ast.unparse(guard))
         self.assertNotIn("admin_channels", ast.unparse(guard))
+        route = ast.unparse(funcs["notify"])
+        self.assertIn("notice = operational_message(who, title)", route)
+        self.assertIn("return service_alert(*notice)", route)
+        self.assertLess(route.index("return service_alert"), route.index("return _deliver"))
         for name in ("check", "run_loop", "daily_report", "crash_alert"):
-            code = ast.unparse(funcs[name])
-            self.assertIn("service_alert(", code)
-            self.assertNotIn("admin_channels(", code)
+            self.assertNotIn("_deliver(", ast.unparse(funcs[name]))
+        for name in ("check", "run_loop", "daily_report"):
+            self.assertIn("service_alert(", ast.unparse(funcs[name]))
+        # All legacy automatic admin producers must match the pinned route. A title
+        # change must not silently turn one into a general-channel notification.
+        alarms = []
+        for name in ("check", "crash_alert"):
+            for node in ast.walk(funcs[name]):
+                if not isinstance(node, ast.Call) or ast.unparse(node.func) != "notify":
+                    continue
+                if isinstance(node.args[0], ast.Constant) and node.args[0].value == "admin":
+                    subject = node.args[2]
+                    assert isinstance(subject, ast.JoinedStr)
+                    first = subject.values[0]
+                    assert isinstance(first, ast.Constant) and isinstance(first.value, str)
+                    prefix = first.value
+                    self.assertIsNotNone(operational_message("admin", prefix))
+                    alarms.append(prefix)
+        self.assertEqual(len(alarms), 4)
+
+    def test_legacy_alarm_privacy(self):
+        title, body = operational_message("admin", "【发送失败】客户 fixture 未收到提醒")
+        self.assertNotIn("fixture", title + body)
+        for prefix in ("【监控异常】", "【监控恢复】"):
+            self.assertEqual(operational_message("admin", prefix)[0], prefix)
+
+    def test_customer_and_private_routes_unchanged(self):
+        for who, title in (("fixture", "有票了！"), ("fixture", "【监控异常】"),
+                           ("admin", "【客户名单备份】"), ("admin", "【客户资料已更新】"),
+                           ("admin", "【预览】"), ("alerts", "【测试】")):
+            self.assertIsNone(operational_message(who, title))
+
+    def test_plain_text_alarm_is_not_an_admin_alarm(self):
+        path = Path(__file__).resolve().parents[1] / "monitor.py"
+        funcs = {n.name: n for n in ast.parse(path.read_text(encoding="utf-8")).body
+                 if isinstance(n, ast.FunctionDef)}
+        check = ast.unparse(funcs["check"])
+        if "alarm_text" in funcs:  # The upstream plain-text update adds the short alert.
+            self.assertIn("notify(cid, c.get('notify', {}), *alarm_text(c, new))", check)
+            self.assertLess(check.index("alarm_text(c, new)"), check.index("alert_text(c, new)"))
+        self.assertIn("delivered, errors = notify(cid, c.get('notify', {}), title, body)", check)
+        self.assertLess(check.index("if delivered:"), check.index("st['alerts'] += 1"))
 
     def test_gap_and_recovery(self):
         now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
