@@ -3,6 +3,8 @@ import datetime as dt
 import hashlib
 import json
 
+from incidents import fault_lines
+
 
 class RosterUnavailable(RuntimeError):
     pass
@@ -88,6 +90,7 @@ def summary(stats, pending, threshold):
              f"双消息投递失败 {stats.get('delivery_errors', 0)} 次，其中邮件 {stats.get('mail_errors', 0)} 次；"
              f"待补发批次 {pending}",
              f"最长相邻检查间隔 {longest}；覆盖率仅估算已记录首末轮之间的时间，不代表连续有票或邮件到达。"]
+    lines.extend(fault_lines(stats))
     return lines, problems
 
 

@@ -69,22 +69,12 @@ class OwnerTests(unittest.TestCase):
             self.assertNotIn("_deliver(", ast.unparse(funcs[name]))
         for name in ("check", "run_loop", "daily_report"):
             self.assertIn("service_alert(", ast.unparse(funcs[name]))
-        # All legacy automatic admin producers must match the pinned route. A title
-        # change must not silently turn one into a general-channel notification.
-        alarms = []
-        for name in ("check", "crash_alert"):
-            for node in ast.walk(funcs[name]):
-                if not isinstance(node, ast.Call) or ast.unparse(node.func) != "notify":
-                    continue
-                if isinstance(node.args[0], ast.Constant) and node.args[0].value == "admin":
-                    subject = node.args[2]
-                    assert isinstance(subject, ast.JoinedStr)
-                    first = subject.values[0]
-                    assert isinstance(first, ast.Constant) and isinstance(first.value, str)
-                    prefix = first.value
-                    self.assertIsNotNone(operational_message("admin", prefix))
-                    alarms.append(prefix)
-        self.assertEqual(len(alarms), 3)
+        for name in ("check", "run_once", "crash_alert", "daily_report", "run_loop"):
+            code = ast.unparse(funcs[name])
+            self.assertIn("service_alert(", code)
+            self.assertNotIn("alert_channels()", code)
+            self.assertNotIn("admin_channels()", code)
+            self.assertNotIn("notify('admin'", code)
         self.assertIn("service_alert('【发送失败】", ast.unparse(funcs["check"]))
 
     def test_legacy_alarm_privacy(self):

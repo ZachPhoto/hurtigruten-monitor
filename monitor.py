@@ -36,6 +36,7 @@ from email.mime.text import MIMEText
 from email.utils import formatdate
 from pathlib import Path
 
+from incidents import QueryFailure, REASONS, RunHealth, category, gap_notice, incident
 from rounds import (RosterUnavailable, confirm_roster, current_roster, deliver_pending,
                     destinations, plan, prune_pending, summary, track_round)
 from safety import (StateReader, alert_channels as pinned_alert_channels, atomic_write,
@@ -310,14 +311,16 @@ class Fetcher:
                 if r.status_code == 200:
                     return self._check_shape(r.json())
                 if r.status_code == 429:
-                    raise RuntimeError("被官网限流（HTTP 429），本轮停止")
-                log(f"[http] status {r.status_code}")
-            except requests.RequestException as e:
-                log(f"[http] {type(e).__name__}")
+                    raise QueryFailure("rate")
+                reason = "http"
+            except requests.Timeout:
+                reason = "timeout"
             except ValueError:
-                log("[http] 返回的不是 JSON")
+                reason = "response"
+            except requests.RequestException:
+                reason = "network"
             if os.environ.get("USE_BROWSER") != "true":
-                raise RuntimeError("普通请求失败；如持续出现，在仓库 Variables 里加 USE_BROWSER=true")
+                raise QueryFailure(reason)
             self._open_browser()
         return self._check_shape(self.browser_page.evaluate(
             """async (b) => {
@@ -333,7 +336,7 @@ class Fetcher:
         """官网改版时返回格式会变：在这里就报错，才能走“连续失败→告警”的流程，而不是后面崩掉没人知道。"""
         if not isinstance(data, list) or any(
                 not isinstance(v, dict) or "departureDateTime" not in v for v in data):
-            raise RuntimeError(f"海达路德接口返回格式变了（{type(data).__name__}），可能是官网改版")
+            raise QueryFailure("response")
         return data
 
     def _open_browser(self):
@@ -400,14 +403,16 @@ class HavilaFetcher:
                 if r.status_code == 200:
                     return r.json()
                 if r.status_code == 429:
-                    raise RuntimeError("被 Havila 限流（HTTP 429），本轮停止")
-                log(f"[havila http] status {r.status_code}")
-            except requests.RequestException as e:
-                log(f"[havila http] {type(e).__name__}")
+                    raise QueryFailure("rate")
+                reason = "http"
+            except requests.Timeout:
+                reason = "timeout"
             except ValueError:
-                log("[havila http] 返回的不是 JSON（可能被 Cloudflare 拦截）")
+                reason = "response"
+            except requests.RequestException:
+                reason = "network"
             if os.environ.get("USE_BROWSER") != "true":
-                raise RuntimeError("Havila 普通请求失败；如持续出现，在仓库 Variables 里加 USE_BROWSER=true")
+                raise QueryFailure(reason)
             self._open_browser()
         return self.browser_page.evaluate(
             """async ([url, b]) => {
@@ -431,7 +436,7 @@ class HavilaFetcher:
         out = []
         data = self.post(self.body(frm, to, adults, first, last))
         if not isinstance(data, list):
-            raise RuntimeError(f"Havila 接口返回格式变了（{type(data).__name__}），可能是官网改版")
+            raise QueryFailure("response")
         for p in data:
             if p.get("locFrom") != frm or p.get("locTo") != to:
                 continue
@@ -1030,7 +1035,7 @@ def end_notices(customers, active_ids, cstate):
                 st["welcomed"] = None
 
 
-def check(customers, snapshot=None):
+def check(customers, snapshot=None, health=None):
     today = oslo_today()
     state = load_state()
     cstate = state.setdefault("customers", {})
@@ -1053,35 +1058,43 @@ def check(customers, snapshot=None):
         return None  # 没有要监控的客户：循环也不用继续了
 
     started = dt.datetime.now(dt.timezone.utc)
+    health = health or RunHealth()
+    previous = state.get("last_active_round")
     if record_round(state, started, CHECK_INTERVAL_MIN):
-        service_alert("【监控间隔异常】已重新开始检查",
-                      "两轮检查之间出现较长空档，期间余票情况未知。请核查任务调度和运行记录。")
+        health.stats["gaps"] = health.stats.get("gaps", 0) + 1
+        service_alert("【监控间隔异常】已重新开始检查", gap_notice(previous, started.astimezone(BEIJING)))
 
     # 两家公司分开查、分开记失败次数：一家官网出问题不影响另一家的客户
-    voyages, failed = {}, set()
+    voyages, failed, faults = {}, set(), {}
     for op in OPERATORS:
         users = [c for c in active if op in c["operators"]]
         if not users:
             continue
-        f = HavilaFetcher() if op == "havila" else Fetcher()
         key = "fail_streak" if op == "hurtigruten" else f"fail_streak_{op}"
+        f = None
         try:
+            f = HavilaFetcher() if op == "havila" else Fetcher()
             voyages.update(fetch_all({op: f}, [{**c, "operators": [op]} for c in users]))
-        except Exception as e:  # noqa: BLE001
+        except Exception as exc:
             failed.add(op)
-            state[key] = state.get(key, 0) + 1
-            n = state[key]
-            log(f"[{op}] 查询失败（连续第 {n} 次）：{type(e).__name__}")
-            if n == FAIL_ALERT_AFTER or (n > FAIL_ALERT_AFTER and (n - FAIL_ALERT_AFTER) % FAIL_ALERT_EVERY == 0):
-                notify("admin", alert_channels(), f"【监控异常】{OPERATORS[op]} 连续 {n} 次查询失败",
-                       f"最近一次错误：{e}\n\n可能是官网改版或限流。检查 GitHub Actions 日志。")
+            reason = faults[op] = category(exc)
+            incident(health.stats, op, reason)
+            n = state[key] = state.get(key, 0) + 1
+            log(f"[health] {op} 查询失败：{REASONS[reason]}，连续 {n} 轮")
+            if n >= FAIL_ALERT_AFTER and (n - FAIL_ALERT_AFTER) % FAIL_ALERT_EVERY == 0:
+                service_alert(f"【监控异常】{OPERATORS[op]} 连续 {n} 次查询失败",
+                              f"原因类别：{REASONS[reason]}。查询不完整，不能据此判断是否有票。")
             continue
         finally:
-            f.close()
+            if f is not None:
+                try:
+                    f.close()
+                except Exception:
+                    log(f"[health] {op} 清理资源失败")
         log(f"[{op}] 本轮请求官网 {f.requests_made} 次")
         if state.get(key, 0) >= FAIL_ALERT_AFTER:
-            notify("admin", alert_channels(), f"【监控恢复】{OPERATORS[op]} 查询已恢复正常",
-                   f"之前连续失败 {state[key]} 次，现已恢复。")
+            service_alert(f"【监控恢复】{OPERATORS[op]} 查询已恢复正常",
+                          f"此前连续失败 {state[key]} 轮，本轮已完成查询。")
         state[key] = 0
     # Never use a previous checkout after an outage or send matches from a superseded plan.
     if snapshot is not None:
@@ -1092,6 +1105,8 @@ def check(customers, snapshot=None):
     requested = {op for c in active for op in c["operators"]}
     outcome = "failed" if failed and failed == requested else ("partial" if failed else "complete")
     stats = track_round(state, started, CHECK_INTERVAL_MIN, outcome)
+    for op, reason in faults.items():
+        incident(stats, op, reason)
     checked_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
     if not failed:
         state["last_ok"] = checked_at
@@ -1155,24 +1170,25 @@ def crash_alert(e):
     n = state["crash_streak"] = state.get("crash_streak", 0) + 1
     if n == 1 or n % FAIL_ALERT_EVERY == 0:
         try:
-            notify("admin", alert_channels(), f"【监控异常】程序出错（连续 {n} 次）",
-                   f"{type(e).__name__}: {e}\n\n监控这几轮没有正常工作，请看 GitHub Actions 日志。")
+            service_alert(f"【监控异常】程序出错（连续 {n} 次）",
+                          "本轮未正常完成，请核查运行摘要。")
         except Exception as e2:  # noqa: BLE001
             log(f"告警也发不出去：{type(e2).__name__}")
     save_state(state)
 
 
-def run_once():
+def run_once(health):
     try:
         try:
             snapshot = _latest_enc() if IN_ACTIONS else None
             customers = load_customers(snapshot)
         except Exception as exc:
             raise RosterUnavailable("本轮清单不可验证") from exc
-        return check(customers, snapshot)
+        return check(customers, snapshot, health)
     except StateError:
         raise
     except RosterUnavailable:
+        health.stats["config"] = health.stats.get("config", 0) + 1
         state = load_state()
         n = state["roster_failures"] = state.get("roster_failures", 0) + 1
         track_round(state, dt.datetime.now(dt.timezone.utc), CHECK_INTERVAL_MIN, "config")
@@ -1182,7 +1198,8 @@ def run_once():
         save_state(state)
         return False
     except Exception as e:  # noqa: BLE001
-        log(f"程序出错：{type(e).__name__}")
+        health.stats["crash"] = health.stats.get("crash", 0) + 1
+        log("[health] 本轮发生程序异常")
         crash_alert(e)
         return False
 
@@ -1194,12 +1211,16 @@ def run_loop():
         time.sleep(random.uniform(0, jitter))
     start = time.monotonic()
     interval = CHECK_INTERVAL_MIN * 60
+    health = RunHealth()
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY") if IN_ACTIONS else None
     all_ok, n = True, 0
+    final_retry = False
     while True:
         n += 1
         log(f"===== 第 {n} 轮  {dt.datetime.now(BEIJING):%m-%d %H:%M:%S}（北京时间）")
         try:
-            ok = run_once()
+            ok = run_once(health)
+            health.record(ok)
         except StateError:
             log("[state] 状态不可用，已停止；请检查缓存与磁盘，勿直接重置")
             try:
@@ -1209,15 +1230,24 @@ def run_loop():
                     log("[state] 管理员告警未发出")
             except Exception:
                 log("[state] 管理员告警未发出")
-            return False
+            return health.finish(log, summary_path, fatal=True)
         if ok is None:
             break
         all_ok = ok and all_ok
         next_at = start + n * interval + random.uniform(-20, 20)
-        if not LOOP_MINUTES or next_at - start > LOOP_MINUTES * 60:
+        if final_retry or not LOOP_MINUTES:
             break
+        if next_at - start > LOOP_MINUTES * 60:
+            if not IN_ACTIONS or not health.allow_final_retry(
+                    time.monotonic() - start, next_at - start, interval, LOOP_MINUTES * 60):
+                break
+            final_retry = True
+            log("[health] 末轮首次短暂异常，保留下一个正常间隔复核一次")
         time.sleep(max(5.0, next_at - time.monotonic()))
-    return all_ok
+    # Do not carry the first transient failure into the exit code after recovery.
+    if not all_ok and health.last:
+        log("::warning::本段存在失败轮次，最终已恢复；请查看运行摘要。")
+    return health.finish(log, summary_path)
 
 
 def main():
