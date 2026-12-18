@@ -626,6 +626,25 @@ def admin_channels():
     return {"email": [os.environ["SMTP_USER"]]} if os.environ.get("SMTP_USER") else {}
 
 
+ALERTS_ENC = HERE / "alerts.enc"
+
+
+def alert_channels():
+    """异常/失败提醒发到哪：alerts.enc（用 customers.pub 加密的 {"email": [...]}，地址不公开）。
+    没有这个文件或解不开时，退回管理员渠道。日报、备份、预览仍走 admin_channels()。"""
+    if ALERTS_ENC.exists():
+        try:
+            from nacl.public import SealedBox
+            raw = SealedBox(_private_key()).decrypt(base64.b64decode(ALERTS_ENC.read_text().strip()))
+            ch = json.loads(raw.decode("utf-8"))
+            for v in _sensitive_values(ch):
+                mask(v)
+            return ch
+        except Exception as e:  # noqa: BLE001
+            log(f"alerts.enc 解不开（{type(e).__name__}），异常提醒改发管理员邮箱")
+    return admin_channels()
+
+
 OP_SHORT = {"hurtigruten": "海达路德", "havila": "Havila"}
 CAT_SHORT = {"PolarInside": "内舱", "PolarOutside": "外舱", "ArcticSuperior": "高级外舱",
              "ExpeditionSuite": "套房", "DECK": "大厅座位"}
@@ -967,14 +986,14 @@ def check(customers):
             n = state[key]
             log(f"[{op}] 查询失败（连续第 {n} 次）：{e}")
             if n == FAIL_ALERT_AFTER or (n > FAIL_ALERT_AFTER and (n - FAIL_ALERT_AFTER) % FAIL_ALERT_EVERY == 0):
-                notify("admin", admin_channels(), f"【监控异常】{OPERATORS[op]} 连续 {n} 次查询失败",
+                notify("admin", alert_channels(), f"【监控异常】{OPERATORS[op]} 连续 {n} 次查询失败",
                        f"最近一次错误：{e}\n\n可能是官网改版或限流。检查 GitHub Actions 日志。")
             continue
         finally:
             f.close()
         log(f"[{op}] 本轮请求官网 {f.requests_made} 次")
         if state.get(key, 0) >= FAIL_ALERT_AFTER:
-            notify("admin", admin_channels(), f"【监控恢复】{OPERATORS[op]} 查询已恢复正常",
+            notify("admin", alert_channels(), f"【监控恢复】{OPERATORS[op]} 查询已恢复正常",
                    f"之前连续失败 {state[key]} 次，现已恢复。")
         state[key] = 0
     if failed and not voyages:
@@ -1013,8 +1032,9 @@ def check(customers):
                     st["alerts"] += 1
                     st["last_alert"] = state["last_ok"]
                 else:
-                    notify("admin", admin_channels(), f"【发送失败】客户 {cid} 有票但提醒没发出去",
-                           "失败渠道：" + "; ".join(errors) + "\n\n" + body)
+                    # 正文只放短报警（不带链接和 emoji），保证微信能弹；详情去 Actions 日志或 Gmail 已发送里看
+                    notify("admin", alert_channels(), f"【发送失败】客户 {cid} 有票但提醒没发出去",
+                           "失败渠道：" + "; ".join(errors) + "\n\n" + alarm_text(c, new)[1].split("\n")[0])
         # 没送达就不记为“已提醒”，下一轮重试
         if delivered:
             # 这轮查询失败的公司，保留它之前的记录，免得恢复后重复提醒
@@ -1042,7 +1062,7 @@ def crash_alert(e):
     n = state["crash_streak"] = state.get("crash_streak", 0) + 1
     if n == 1 or n % FAIL_ALERT_EVERY == 0:
         try:
-            notify("admin", admin_channels(), f"【监控异常】程序出错（连续 {n} 次）",
+            notify("admin", alert_channels(), f"【监控异常】程序出错（连续 {n} 次）",
                    f"{type(e).__name__}: {e}\n\n监控这几轮没有正常工作，请看 GitHub Actions 日志。")
         except Exception as e2:  # noqa: BLE001
             log(f"告警也发不出去：{type(e2).__name__}")
@@ -1113,6 +1133,13 @@ def main():
         target = sys.argv[2] if len(sys.argv) > 2 else "admin"
         if target == "admin":
             channels = admin_channels()
+        elif target == "alerts":
+            # 异常提醒的收件邮箱：发一封和真异常同样格式的测试（纯文字、标题无 emoji）
+            ok, errors = notify("alerts", alert_channels(), "【测试】监控异常提醒已连通",
+                                "这是一条测试消息，不是真的出了问题。\n"
+                                "以后官网连续查不通、程序出错、有票提醒发不出去时，都会这样发到这个邮箱。")
+            log("测试消息已发送" if ok else f"测试失败：{errors}")
+            sys.exit(0 if ok else 1)
         else:
             match = [c for c in customers if c["id"] == target]
             if not match:

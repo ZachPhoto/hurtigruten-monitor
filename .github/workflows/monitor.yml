@@ -13,7 +13,7 @@ on:
         description: "check = 正常查询；test-notify = 发测试提醒；preview-mail = 把有票/报告邮件样子发到管理员邮箱（target 填客户编号或 admin）；list = 列出客户；selftest = 检查官网接口；pubkey = 显示客户资料加密公钥；export = 把完整客户名单发到管理员邮箱备份"
         default: check
       target:
-        description: "test-notify 时填客户编号（如 C001）或 admin；selftest 时可填日期或航线（如 2027-02-07、BGO-TRD@2027-01-20、havila:TOS-SVJ@2027-01-11）"
+        description: "test-notify 时填客户编号（如 C001）、admin，或 alerts（异常提醒邮箱）；selftest 时可填日期或航线（如 2027-02-07、BGO-TRD@2027-01-20、havila:TOS-SVJ@2027-01-11）"
         default: admin
 
 permissions:
