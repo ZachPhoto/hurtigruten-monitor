@@ -5,6 +5,8 @@
 **只提醒，不自动下单，不保证一定能订到。**
 
 ## 客户资料放在哪
+> 现在的做法：客户资料加密存在 `customers.enc`，接单用工作流“录入/修改客户”（`customers.yml`），任何 agent 都能做，详见 HANDOVER.md 第 4 节。下面是旧说明。
+
 客户的联系方式和行程**不放进仓库**（这是公开仓库，任何人都能看到文件和运行日志）：
 - 云端：GitHub Secret `CUSTOMERS_JSON`（加密存储，日志里自动打码）
 - 本地：`customers.json`（已在 `.gitignore` 里，不会被提交）

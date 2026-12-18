@@ -7,6 +7,10 @@
   python manage.py resume C001      恢复
   python manage.py remove C001      删除
   python manage.py seal             把 customers.json 加密成 customers.enc（提交到仓库后几分钟内生效，推荐）
+  python manage.py order '<订单JSON>' [--dispatch]
+                                    【推荐，任何 agent 都能用】把订单加密成一串乱码；加 --dispatch 直接交给
+                                    GitHub Actions“录入/修改客户”去执行（需要 gh 已登录或 GH_TOKEN）。
+                                    订单格式见 orders.py 开头和 HANDOVER.md。不需要本地 customers.json。
   python manage.py push             （旧办法）把 customers.json 上传到 GitHub Secret CUSTOMERS_JSON
                                     （需要已安装并登录 GitHub CLI：gh auth login）
 
@@ -204,6 +208,29 @@ def seal():
     print("已生成 customers.enc。提交并推到 main 后，云端监控几分钟内就会用上新资料。")
 
 
+def order(args):
+    import orders
+    dispatch = "--dispatch" in args
+    args = [a for a in args if a != "--dispatch"]
+    if not args:
+        sys.exit("用法：python manage.py order '<订单JSON>' 或 order @订单文件.json [--dispatch]")
+    text = Path(args[0][1:]).read_text(encoding="utf-8") if args[0].startswith("@") else args[0]
+    try:
+        blob = orders.seal_order(json.loads(text))
+    except (ValueError, KeyError) as e:
+        sys.exit(f"订单有误：{e}")
+    if not dispatch:
+        print(blob)
+        print("\n把上面这串（已加密）交给工作流 customers.yml 的 order 输入，例如：", file=sys.stderr)
+        print(f"gh api -X POST repos/{REPO}/actions/workflows/customers.yml/dispatches "
+              f"-f ref=main -f 'inputs[order]=<上面那串>'", file=sys.stderr)
+        return
+    subprocess.run(["gh", "api", "-X", "POST", f"repos/{REPO}/actions/workflows/customers.yml/dispatches",
+                    "-f", "ref=main", "-f", f"inputs[order]={blob}"], check=True)
+    print("已提交给 GitHub Actions“录入/修改客户”。1~2 分钟后看运行结果：\n"
+          f"gh api 'repos/{REPO}/actions/workflows/customers.yml/runs?per_page=1' -q '.workflow_runs[0] | .html_url, .status, .conclusion'")
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "list"
     arg = sys.argv[2] if len(sys.argv) > 2 else None
@@ -215,6 +242,8 @@ def main():
         set_paused(arg, cmd == "pause")
     elif cmd == "remove" and arg:
         remove(arg)
+    elif cmd == "order":
+        order(sys.argv[2:])
     elif cmd == "seal":
         seal()
     elif cmd == "push":

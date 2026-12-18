@@ -1,7 +1,7 @@
 # 交接说明（给接手这个项目的 AI agent）
 
 > 本仓库是**公开仓库**：这份文件和仓库里任何文件都不能写客户姓名、邮箱、行程、订单金额，也不能写任何密码或 Token。
-> 最后更新：2026-12-18
+> 最后更新：2026-12-18（加入“任何 agent 都能接单”的订单流程）
 
 ## 1. 这个项目是什么
 一个“挪威沿海邮轮港到港余票监控提醒”服务，用户在小红书上售卖（对外说“余票监控提醒”，**不说“代抢”**，不自动下单，不保证订到）。
@@ -38,7 +38,9 @@ python manage.py seal  ──用公钥 customers.pub 加密（NaCl SealedBox）�
 Actions 每轮 git fetch main，拿最新 customers.enc，用私钥解密
 私钥 = sha256("hurtigruten-monitor/customers/v1|" + SMTP_PASS)，不单独保存，不需要新 Secret
 ```
-- **明文清单存放位置**：用户 Claude 项目的共享文件夹 `/mnt/project-files/hurtigruten-monitor-private/customers.json`。改之前先重新读一遍（其他线程也可能写）。
+- **唯一权威名单 = main 上的 `customers.enc`**。接单不需要任何本地明文名单：用下面第 4 节的“订单”流程，在 GitHub Actions 里解密、修改、重新加密。
+- 每次改动后 Actions 会把**最新完整明文名单**发到管理员邮箱（`SMTP_USER`）当备份；也可随时手动运行 `monitor.yml` 的 `mode=export` 再发一份。
+- 旧做法留下的明文副本在用户 Claude 项目文件夹 `/mnt/project-files/hurtigruten-monitor-private/customers.json`，**可能已过期，不要再以它为准**，也不要用它覆盖 `customers.enc`。
 - 字段格式见 `customers.example.json` 和 README 的字段表。客户邮件相关字段：
   - `report_hours`：几小时发一次监控报告（默认 6；0 = 不发）。
   - 夜间免打扰：北京时间 23:00–08:00 不发定时报告（有票提醒照发），环境变量 `QUIET_START` / `QUIET_END`。
@@ -46,19 +48,35 @@ Actions 每轮 git fetch main，拿最新 customers.enc，用私钥解密
 - **换了 Gmail 应用密码后**（解密会失败并告警）：
   1. 手动运行 workflow，`mode=pubkey`，从日志 `PUBKEY=...` 拿新公钥；
   2. 更新仓库 `customers.pub`；
-  3. 重新 `python manage.py seal`，提交新的 `customers.enc`。
+  3. 旧 `customers.enc` 已解不开：从管理员邮箱里最近一封【客户资料已更新】/【客户名单备份】拿明文，提交一个删除 `customers.enc` 的改动（用户确认合并），再按第 4 节用 `add`（带原 `id`）把客户逐个重新录入。
 
-## 4. 接单流程（全部由 agent 在云端做，用户只发客户信息）
-1. 用户在项目里发来客户信息（航线、日期、人数、舱型、要盯哪家、客户 QQ 邮箱、报告频率）。
-2. 在云端克隆仓库，`pip install -r requirements.txt`，把共享文件夹里的 `customers.json` 复制到仓库目录（它在 `.gitignore` 里，不会被提交）。
-3. 新增客户：`manage.py add` 是交互式的，agent 也可以直接按 `customers.example.json` 的格式编辑 JSON（编号顺延，如 C002）。改完把 JSON 写回共享文件夹。
-4. `python manage.py seal` 生成新的 `customers.enc`。
-5. 开分支、提交 `customers.enc`、开 PR。**合并到 main 必须先得到用户确认**（自动模式会拦合并）。
-6. 合并后用 `gh api -X POST repos/lukaphoto2024-alt/hurtigruten-monitor/actions/workflows/monitor.yml/dispatches -f ref=main -f inputs[mode]=test-notify -f inputs[target]=C00X` 发测试邮件，确认客户能收到。
-7. **客户付款前不要开监控**。用户说“已付款/开始监控”后：开 PR 取消注释 `monitor.yml` 的 `schedule` 两行，用户确认后合并。首次 check 会自动给客户发“📌已开始监控”。（如果定时已经开着，只要新 `customers.enc` 合并到 main，几分钟内自动生效。）
-8. 客户订到后：把该客户 `paused` 设为 `true` → seal → PR → 合并，客户会收到“🔚监控已结束”。没有任何活跃客户时，可以再把 `schedule` 注释掉。
+## 4. 接单流程（任何 agent 都能做：Claude / Codex / GPT…，只需要能访问本仓库）
+用户手动把客户信息发给某个 agent，由这个 agent 完成全部步骤，**不需要用户做任何操作**，也不依赖其他 agent 的文件。
 
-> `manage.py push`（写 Secret）和 README 里提到的 `gh secret set` 是旧办法：云端代理会拦 GitHub Secrets 接口，用户手机也打不开 Secret 页面，**不要用**。
+1. 克隆仓库，`pip install -r requirements.txt`（只用到 `pynacl`）。
+2. 把客户信息写成“订单” JSON（明文只留在你自己的环境里，**不要提交、不要写进 PR/issue/commit 信息**）。格式（详见 `orders.py` 开头）：
+   ```json
+   {"action": "add", "customer": {
+     "routes": ["特罗姆瑟 斯沃尔维尔"], "dates": ["2027-02-09"], "adults": 2,
+     "operators": "两家", "categories": "1235",
+     "email": ["客户QQ号@qq.com"], "report_hours": 6, "quiet_hours": true,
+     "note": "小红书昵称/金额，只管理员看"}}
+   ```
+   - 不写 `id` 会自动编号（C002、C003…）；写了已存在的 `id` 就整条替换。
+   - 修改：`{"action": "update", "id": "C001", "set": {"report_hours": 3}}`；暂停/恢复/删除：`{"action": "pause"|"resume"|"remove", "id": "C001"}`；多个操作可以放进一个列表。
+   - 港口可写中文/挪威语/代码；`operators` 可写 `海达路德`/`havila`/`两家`；`categories` 可写数字 1 内舱 2 外舱 3 高级外舱 4 套房 5 大厅。字段全集见 README 字段表。
+3. 加密并提交（二选一）：
+   - **能调 GitHub 接口**（有 `gh` 或 `GH_TOKEN`）：`python manage.py order '<订单JSON>' --dispatch`。它会本地检查格式、用 `customers.pub` 加密，然后触发工作流 `customers.yml`（“录入/修改客户”）。不带 `--dispatch` 只打印加密串，可自己调 `POST repos/lukaphoto2024-alt/hurtigruten-monitor/actions/workflows/customers.yml/dispatches`，`inputs[order]=<加密串>`。
+   - **只能提交代码/开 PR**：`python manage.py order '<订单JSON>' > orders/<时间戳>.enc`，开 PR。合并到 main 后工作流自动处理（合并前需用户确认）。
+4. 工作流在 Actions 里：解密订单 + 现有名单 → 合并 → 重新加密 → 直接提交 `customers.enc` 到 main（提交信息不含客户信息）→ 给新客户发【测试】邮件 → 把最新完整名单发到管理员邮箱备份 → 日志里打印打码后的客户概况。
+5. 看结果：`gh api 'repos/lukaphoto2024-alt/hurtigruten-monitor/actions/workflows/customers.yml/runs?per_page=1'`，`conclusion=success` 即完成；失败时日志第一行写明原因（订单有误时**不会改任何东西**）。新客户编号在日志“本次变更”里。
+6. **客户付款前不要开监控**。用户说“已付款/开始监控”后：开 PR 取消注释 `monitor.yml` 的 `schedule` 两行，用户确认后合并。首次 check 会自动给客户发“📌已开始监控”。**注意：如果定时已经开着，录入的客户马上进入监控**并收到“📌已开始监控”；客户还没付款时就先用 `"paused": true` 录入，付款后再 `resume`。
+7. 客户订到后：`{"action": "pause", "id": "C00X"}`，客户会收到“🔚监控已结束”。没有任何活跃客户时，可以再把 `schedule` 注释掉。
+
+> 多个 agent 同时接单也安全：工作流 `concurrency: customers` 会排队，一个处理完再处理下一个。
+> 公开仓库注意：工作流输入、日志、提交都是公开的，只能出现加密串；邮箱/备注在日志里自动打码。
+> `manage.py add/seal` + 本地 `customers.json` 的旧流程仍可用，但需要先拿到最新明文（用 `mode=export` 发到管理员邮箱），容易和别的 agent 冲突，**不推荐**。
+> `manage.py push`（写 Secret）和 README 里提到的 `gh secret set` 是旧办法：云端代理会拦 GitHub Secrets 接口，**不要用**。
 
 ## 5. 发给客户的邮件
 标题开头即状态，客户在微信“QQ邮箱提醒”的推送栏一眼能看到：
@@ -81,6 +99,9 @@ Actions 每轮 git fetch main，拿最新 customers.enc，用私钥解密
 | `list` | – | 日志里列出客户（只显示编号和概况，邮箱自动打码） |
 | `selftest` | 如 `BGO-TRD@2027-01-20`、`havila:TOS-SVJ@2027-01-11` | 检查官网接口是否正常 |
 | `pubkey` | – | 打印加密公钥 |
+| `export` | – | 把完整客户名单（明文）发到管理员邮箱备份，日志里不打印 |
+
+另有工作流 `customers.yml`（“录入/修改客户”），见第 4 节。
 
 ## 8. 用户的偏好和规矩（务必遵守）
 - 全程用**中文**交流，说人话，少术语。

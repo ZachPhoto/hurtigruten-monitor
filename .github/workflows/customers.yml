@@ -1,0 +1,84 @@
+name: 录入/修改客户
+
+# 任何能访问本仓库的 agent 都能接单：订单在 agent 那边用公钥加密（python manage.py order ...），
+# 这里在 GitHub Actions 里解密、合并进 customers.enc、提交到 main、给客户发测试邮件、把完整名单备份到管理员邮箱。
+# 公开仓库：输入框里只放加密后的乱码；邮箱等敏感值在日志里自动打码；commit 信息不含客户信息。
+on:
+  workflow_dispatch:
+    inputs:
+      order:
+        description: "加密后的订单（python manage.py order '<订单JSON>' 的输出）。不要填明文！"
+        required: true
+      test_notify:
+        description: "新增客户 / 改了提醒渠道后，给客户发一封测试邮件"
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+    paths: ["orders/*.enc"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: customers
+  cancel-in-progress: false
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+
+      - name: 解密订单并更新客户资料
+        id: apply
+        env:
+          ORDER: ${{ github.event.inputs.order }}
+          ADMIN_NOTIFY: ${{ secrets.ADMIN_NOTIFY }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+        run: python orders.py apply
+
+      - name: 提交到 main
+        run: |
+          git config user.name "monitor-bot"
+          git config user.email "monitor-bot@users.noreply.github.com"
+          git add -A customers.enc orders
+          git diff --cached --quiet && { echo "没有变化"; exit 0; }
+          git commit -q -m "更新客户资料（加密）"
+          for i in 1 2 3 4; do
+            git push -q origin HEAD:main && exit 0
+            sleep $((i * 5)); git pull -q --rebase origin main
+          done
+          exit 1
+
+      - name: 给客户发测试邮件
+        if: ${{ steps.apply.outputs.test_ids != '' && github.event.inputs.test_notify != 'false' }}
+        env:
+          ADMIN_NOTIFY: ${{ secrets.ADMIN_NOTIFY }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          TEST_IDS: ${{ steps.apply.outputs.test_ids }}
+        run: |
+          rc=0
+          for id in $TEST_IDS; do python monitor.py test-notify "$id" || rc=1; done
+          exit $rc
+
+      - name: 当前客户概况（邮箱已打码）
+        if: always()
+        env:
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+        run: python monitor.py list

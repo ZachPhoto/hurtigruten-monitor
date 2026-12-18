@@ -1027,6 +1027,14 @@ def main():
                 f"{'/'.join(c['categories'])}  渠道：{','.join(k for k, v in c.get('notify', {}).items() if v)}")
         return
 
+    if mode == "export":
+        # 把完整客户名单（明文）发到管理员邮箱，日志里不打印内容。用于备份 / 交接
+        raw = json.dumps({"customers": customers}, ensure_ascii=False, indent=2)
+        ok, errors = notify("admin", admin_channels(), f"【客户名单备份】共 {len(customers)} 位",
+                            "当前完整客户名单（仓库里 customers.enc 解密后的内容）：\n\n" + raw)
+        log("名单已发到管理员邮箱" if ok else f"发送失败：{errors}")
+        sys.exit(0 if ok else 1)
+
     if mode == "test-notify":
         target = sys.argv[2] if len(sys.argv) > 2 else "admin"
         if target == "admin":
