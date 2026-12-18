@@ -1,4 +1,5 @@
 """Pure policy and local file guards. No network, credentials or monitor imports."""
+import base64
 import datetime as dt
 import json
 import re
@@ -115,6 +116,26 @@ class StateReader:
             log("[state] 启动未找到缓存，可能是首次运行或记录已丢失，可能重复提醒")
             return checked_state(None, allow_new=True)
         return checked_state(raw)
+
+
+# Private destination sealed to the repository's existing public key. Not an order.
+# Keep the ciphertext in reviewed code, never load it from a customer record.
+_OWNER_DESTINATION = "lDCvi3dxNmFRFZ/worpGDar715/+2hYE8JTxuzEuwg/fDtStERDnstBrqPvPMJFT0IEZ9cdFCJmwtH4NW77GF8fPWu4IhUJni8n79V4V/MWmIPrh"
+_OWNER_CONTEXT = b"owner-alert-only/v1\x00"
+
+
+def alert_channels(private_key):
+    """Only the pinned encrypted recipient; failure must not select another destination."""
+    from nacl.public import SealedBox
+
+    try:
+        raw = SealedBox(private_key()).decrypt(base64.b64decode(_OWNER_DESTINATION, validate=True))
+        if not raw.startswith(_OWNER_CONTEXT):
+            return {}
+        return owner_channels(raw[len(_OWNER_CONTEXT):].decode("ascii"))
+    except Exception:
+        # No exception text: addresses, key material and payloads must not enter logs.
+        return {}
 
 
 def owner_channels(sender):

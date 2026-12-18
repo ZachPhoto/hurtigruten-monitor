@@ -1,4 +1,5 @@
 import ast
+import base64
 import datetime as dt
 import json
 import os
@@ -9,7 +10,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from checkpoints import Checkpoints, MAGIC
-from safety import owner_channels, record_round
+from nacl.public import PrivateKey, SealedBox
+
+from safety import alert_channels, owner_channels, record_round
 from watchdog import assess
 
 
@@ -24,6 +27,30 @@ class OwnerTests(unittest.TestCase):
                       "a@b.test\nBcc: other@c.test", "name <x@example.org>", "a@b.test\n"):
             self.assertEqual(owner_channels(value), {})
 
+    def test_sealed_owner_only(self):
+        key = PrivateKey.generate()
+        address = "one@example.invalid"
+        payload = b"owner-alert-only/v1\x00" + address.encode("ascii")
+        blob = base64.b64encode(SealedBox(key.public_key).encrypt(payload)).decode("ascii")
+        with patch("safety._OWNER_DESTINATION", blob), patch.dict(os.environ, {
+            "SMTP_USER": "sender@example.invalid", "ADMIN_NOTIFY": '{"email":["other@example.invalid"]}'
+        }):
+            self.assertEqual(alert_channels(lambda: key), {"email": [address]})
+            self.assertEqual(alert_channels(PrivateKey.generate), {})
+
+    def test_reject_other_payloads(self):
+        key = PrivateKey.generate()
+        for payload in (b"{}", b"one@example.invalid", b"owner-alert-only/v1\x00a@b.test,c@d.test",
+                        b"owner-alert-only/v1\x00a@b.test\nBcc: c@d.test"):
+            blob = base64.b64encode(SealedBox(key.public_key).encrypt(payload)).decode("ascii")
+            with patch("safety._OWNER_DESTINATION", blob):
+                self.assertEqual(alert_channels(lambda: key), {})
+
+    def test_invalid_ciphertext_or_missing_key(self):
+        with patch("safety._OWNER_DESTINATION", "not base64!"):
+            self.assertEqual(alert_channels(PrivateKey.generate), {})
+        self.assertEqual(alert_channels(lambda: None), {})
+
     def test_wiring(self):
         # Check the production route without importing any notifier or making network calls.
         path = Path(__file__).resolve().parents[1] / "monitor.py"
@@ -31,7 +58,8 @@ class OwnerTests(unittest.TestCase):
                  if isinstance(n, ast.FunctionDef)}
         guard = funcs["service_alert"]
         self.assertEqual([arg.arg for arg in guard.args.args], ["title", "body"])
-        self.assertIn("owner_channels(os.environ.get('SMTP_USER'))", ast.unparse(guard))
+        self.assertIn("alert_channels(_private_key)", ast.unparse(guard))
+        self.assertNotIn("SMTP_USER", ast.unparse(guard))
         self.assertNotIn("admin_channels", ast.unparse(guard))
         for name in ("check", "run_loop", "daily_report", "crash_alert"):
             code = ast.unparse(funcs[name])
@@ -54,7 +82,7 @@ class CheckpointTests(unittest.TestCase):
         self.path = Path(folder.name) / "sample"
         self.db = Path(folder.name) / "durable.db"
         self.key = os.urandom(32)
-        self.state = {"customers": {"fixture-only": {"seen": {"abc": 1}}}}
+        self.state: dict = {"customers": {"fixture-only": {"seen": {"abc": 1}}}}
         self.path.write_text(json.dumps(self.state), encoding="utf-8")
 
     def test_migrate_and_restart(self):

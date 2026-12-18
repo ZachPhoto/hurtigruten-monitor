@@ -35,7 +35,7 @@ from email.mime.text import MIMEText
 from email.utils import formatdate
 from pathlib import Path
 
-from safety import (StateReader, atomic_write, checked_state, complete, owner_channels,
+from safety import (StateReader, alert_channels, atomic_write, checked_state, complete,
                     record_round, report_subject, validate_ids)
 
 import requests
@@ -636,10 +636,11 @@ def admin_channels():
 
 def service_alert(title, body):
     """One fixed destination. Deliberately accepts no customer or recipient argument."""
-    channels = owner_channels(os.environ.get("SMTP_USER"))
+    channels = alert_channels(_private_key)
     if not channels:
-        log("[admin] 无有效的单一发信邮箱，预警未发出，不转发")
+        log("[admin] 专用收件地址不可用，预警未发出，不转发")
         return False, ["管理员邮箱不可用"]
+    mask(channels["email"][0])
     sent, errors = notify("admin", channels, title, body)
     if not sent:
         log("[admin] 预警发送失败，不转发")
