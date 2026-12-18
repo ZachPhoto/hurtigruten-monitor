@@ -27,6 +27,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import monitor  # noqa: E402
+from safety import atomic_write, existing_roster, next_id, validate_ids  # noqa: E402
 
 CAT_NUM = {"1": "PolarInside", "2": "PolarOutside", "3": "ArcticSuperior", "4": "ExpeditionSuite", "5": "DECK"}
 CAT_ALL = set(CAT_NUM.values())
@@ -154,24 +155,23 @@ def normalize(c, partial=False):
                 raise OrderError(f"缺少 {k}")
         for k, v in DEFAULTS.items():
             out.setdefault(k, v)
-        out.setdefault("expires", max(out["dates"]))
+        dates = out["dates"]
+        if not isinstance(dates, list) or not dates:
+            raise OrderError("至少需要一个出发日期")
+        out.setdefault("expires", max(dates))
     return out
-
-
-def _next_id(customers):
-    nums = [int(c["id"][1:]) for c in customers if str(c.get("id", ""))[:1] == "C" and c["id"][1:].isdigit()]
-    return f"C{max(nums, default=0) + 1:03d}"
 
 
 def apply(data, orders):
     """把订单应用到客户名单上。返回 (新名单, 变更说明列表, 需要发测试邮件的客户编号)。"""
     customers = data["customers"]
+    validate_ids(customers)
     changes, test_ids = [], []
     for o in (orders if isinstance(orders, list) else [orders]):
         action = o.get("action")
         if action == "add":
             c = normalize(o.get("customer") or {})
-            c = {"id": c.get("id") or _next_id(customers), **{k: v for k, v in c.items() if k != "id"}}
+            c = {"id": c.get("id") or next_id(customers), **{k: v for k, v in c.items() if k != "id"}}
             old = [i for i, x in enumerate(customers) if x["id"] == c["id"]]
             if old:
                 customers[old[0]] = c
@@ -203,7 +203,8 @@ def apply(data, orders):
             changes.append(f"{cid} 删除")
         else:
             raise OrderError(f"不认识的 action：{action}（只能是 add/update/pause/resume/remove）")
-    return data, changes, list(dict.fromkeys(test_ids))
+    remaining = validate_ids(customers)
+    return data, changes, [cid for cid in dict.fromkeys(test_ids) if cid in remaining]
 
 
 # ---------------------------------------------------------------- 加密
@@ -246,27 +247,32 @@ def _mask_all(obj):
             _mask_all(v)
 
 
-def apply_in_actions(blob: str):
+def apply_in_actions(blob: str | list[str]):
     """Actions 端：解密订单和现有名单 → 合并 → 重新加密写回 customers.enc。"""
     from nacl.public import SealedBox
     try:
-        order = json.loads(SealedBox(monitor._private_key()).decrypt(base64.b64decode(blob.strip())))
+        box = SealedBox(monitor._private_key())
+        order = []
+        for item in ([blob] if isinstance(blob, str) else blob):
+            decoded = json.loads(box.decrypt(base64.b64decode(item.strip())))
+            order.extend(decoded if isinstance(decoded, list) else [decoded])
+        if not order:
+            sys.exit("空订单，未修改名单")
     except Exception:  # noqa: BLE001
         sys.exit("订单解密失败：订单要用仓库当前的 customers.pub 加密（python manage.py order ...）")
     _mask_all(order)
     enc_file = HERE / "customers.enc"
-    data = {"customers": []}
-    if enc_file.exists() and enc_file.read_text().strip():
-        data = json.loads(monitor.decrypt_customers(enc_file.read_text().strip()))
-        if isinstance(data, list):
-            data = {"customers": data}
+    try:
+        data = existing_roster(enc_file, monitor.decrypt_customers)
+    except (OSError, ValueError, RuntimeError):
+        sys.exit("原名单缺失、损坏、编号冲突或无法解密；已中止，未创建新名单")
     _mask_all(data)
     try:
         data, changes, test_ids = apply(data, order)
-    except (OrderError, KeyError, TypeError) as e:
-        sys.exit(f"订单有误，没有做任何修改：{e}")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        sys.exit("订单格式或编号无效；未保存本次变更")
     raw = json.dumps(data, ensure_ascii=False, indent=2)
-    enc_file.write_text(seal_bytes(raw.encode("utf-8")) + "\n")
+    atomic_write(enc_file, (seal_bytes(raw.encode("utf-8")) + "\n").encode("ascii"))
     return data, changes, test_ids, raw
 
 
@@ -278,15 +284,12 @@ def actions_main():
     blobs = [blob] if blob else [f.read_text().strip() for f in files]
     if not blobs:
         sys.exit("没有收到订单（ORDER 为空，orders/ 里也没有 *.enc）")
-    changes, test_ids, raw = [], [], ""
-    for b in blobs:
-        _, ch, ids, raw = apply_in_actions(b)
-        changes += ch
-        test_ids += [i for i in ids if i not in test_ids]
+    # Validate the entire batch, including later files, before replacing the roster once.
+    _, changes, test_ids, raw = apply_in_actions(blobs)
     if not blob:
         for f in files:
             f.unlink()
-    monitor.log("本次变更：" + "；".join(changes))
+    monitor.log(f"本次变更 {len(changes)} 项，详情见管理员通知")
     out = os.environ.get("GITHUB_OUTPUT")
     if out:
         with open(out, "a") as f:

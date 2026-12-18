@@ -14,13 +14,15 @@
   python manage.py push             （旧办法）把 customers.json 上传到 GitHub Secret CUSTOMERS_JSON
                                     （需要已安装并登录 GitHub CLI：gh auth login）
 
-改完记得 push，云端监控才会生效。
+请勿把明文提交至仓库。已有密文时必须先核对完整明文清单再进行本地编辑。
 """
 import datetime as dt
 import json
 import subprocess
 import sys
 from pathlib import Path
+
+from safety import atomic_write, checked_payload, editable, next_id, validate_ids
 
 HERE = Path(__file__).resolve().parent
 FILE = HERE / "customers.json"
@@ -54,12 +56,13 @@ CATS = {"1": "PolarInside", "2": "PolarOutside", "3": "ArcticSuperior", "4": "Ex
 
 
 def load():
-    return json.loads(FILE.read_text(encoding="utf-8")) if FILE.exists() else {"customers": []}
+    return editable(FILE)
 
 
 def save(data):
-    FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"已保存到 {FILE.name}。记得运行 python manage.py push 同步到云端。")
+    validate_ids(data["customers"])
+    atomic_write(FILE, json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"))
+    print("已保存明文。核对完整清单后再用 seal 加密，勿提交明文。")
 
 
 REPO = "lukaphoto2024-alt/hurtigruten-monitor"
@@ -110,8 +113,8 @@ def _int(text):
 
 def add():
     data = load()
-    n = len(data["customers"]) + 1
-    cid = ask("客户编号", f"C{n:03d}")
+    cid = ask("客户编号", next_id(data["customers"]))
+    validate_ids([*data["customers"], {"id": cid}])
     note = ask("备注（小红书昵称、订单号、金额，只你自己看）")
     routes = []
     print("航线：每行一段，起点和终点用空格隔开，中文/挪威语/代码都行，如 “特罗姆瑟 斯沃尔维尔”、“Tromso Svolvaer”、“TOS SVJ”，空行结束")
@@ -154,7 +157,7 @@ def add():
         "categories": cats or list(CATS.values())[:3] + ["DECK"], "accessible": ask("Havila 无障碍舱也提醒吗（y/n）", "n").lower() == "y",
         "notify": notify, "expires": ask("服务截止日期", max(dates), lambda d: dt.date.fromisoformat(d).isoformat()),
         "max_alerts": ask("最多提醒几次（0=不限）", "0", _int), "paused": False,
-        "report_hours": ask("几小时给客户发一次监控报告（如 3、6、12、24；0=不发；夜里 23–8 点不发）", "6", _int),
+        "report_hours": ask("几小时给客户发一次监控报告（如 3、6、12、24；0=不发）", "6", _int),
         "quiet_hours": ask("夜里 23–8 点不发监控报告吗（y=勿扰 / n=全天都发）", "y").lower() != "n",
     })
     save(data)
@@ -181,7 +184,7 @@ def remove(cid):
 
 
 def push():
-    raw = json.dumps(load(), ensure_ascii=False)
+    raw = checked_payload(load()).decode("utf-8")
     # 指定仓库，在哪个文件夹运行都能推（需要已安装 GitHub CLI 并 gh auth login）
     subprocess.run(["gh", "secret", "set", "CUSTOMERS_JSON", "--repo", REPO, "--body", raw], check=True, cwd=HERE)
     print("已更新 GitHub Secret CUSTOMERS_JSON。")
@@ -203,8 +206,9 @@ def seal():
     import base64
     from nacl.public import PublicKey, SealedBox
     pub = PublicKey(base64.b64decode((HERE / "customers.pub").read_text().strip()))
-    raw = json.dumps(load(), ensure_ascii=False).encode("utf-8")
-    (HERE / "customers.enc").write_text(base64.b64encode(SealedBox(pub).encrypt(raw)).decode() + "\n")
+    raw = checked_payload(load())
+    encrypted = base64.b64encode(SealedBox(pub).encrypt(raw))
+    atomic_write(HERE / "customers.enc", encrypted + b"\n")
     print("已生成 customers.enc。提交并推到 main 后，云端监控几分钟内就会用上新资料。")
 
 

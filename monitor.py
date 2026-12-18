@@ -9,16 +9,14 @@
                （官网 Port-to-port → Book 打开的订票系统自己用的接口）
 客户用 operators 字段选公司：["hurtigruten"]（默认）、["havila"] 或两家都盯。
 
-客户配置不放进仓库：
-  - GitHub Actions 里从 Secret `CUSTOMERS_JSON` 读取（JSON 原文或 base64 均可）
-  - 本地运行时读取 customers.json（已加入 .gitignore）
+客户明文不进仓库。优先读取 customers.enc，旧配置只作兼容。
 格式见 customers.example.json。
 
 用法：
   python monitor.py check              正常查询一次
   python monitor.py test-notify C001   给某个客户的所有渠道发一条测试提醒
   python monitor.py test-notify admin  给管理员渠道发一条测试提醒
-  python monitor.py list               列出客户（只打印编号和行程，不打印联系方式）
+  python monitor.py list               仅输出汇总数量
   python monitor.py selftest [参数]    用一个内置示例行程查一次官网，确认接口还能用（不发任何提醒）
                                        参数如 2027-02-07、BGO-TRD@2027-01-20、havila:TOS-SVJ@2027-01-11
 """
@@ -38,6 +36,8 @@ from email.utils import formatdate
 from pathlib import Path
 
 import requests
+
+from safety import StateReader, atomic_write, checked_state, complete, report_subject, validate_ids
 
 HERE = Path(__file__).resolve().parent
 STATE_FILE = Path(os.environ.get("STATE_FILE") or HERE / "state" / "state.json")
@@ -137,6 +137,13 @@ def oslo_offset(day: dt.date) -> dt.timedelta:
     return dt.timedelta(hours=2 if summer else 1)
 
 
+def oslo_today():
+    # Reuse the existing Norwegian offset rule without requiring system tzdata.
+    # UTC and Oslo dates can differ only late in the UTC day, after any DST change.
+    now = dt.datetime.now(dt.timezone.utc)
+    return (now + oslo_offset(now.date())).date()
+
+
 def log(msg):
     print(msg, flush=True)
 
@@ -200,6 +207,7 @@ def load_customers():
         raw = base64.b64decode(raw).decode("utf-8")
     data = json.loads(raw)
     customers = data["customers"] if isinstance(data, dict) else data
+    validate_ids(customers)
     for c in customers:
         for v in _sensitive_values(c.get("notify", {})):
             mask(v)
@@ -589,6 +597,8 @@ def send_wecom(key_or_url, title, body):
 
 def notify(who, channels, title, body):
     """发到所有配置的渠道。某个渠道失败不影响其他渠道；至少一个成功才算送达。"""
+    if IN_ACTIONS and who != "admin":
+        who = "client"
     ok, errors = 0, []
     senders = {
         "email": lambda v: send_mail(v if isinstance(v, list) else [v], title, body),
@@ -681,26 +691,34 @@ def alert_text(c, new):
 
 # ---------------------------------------------------------------- 状态
 
+class StateError(RuntimeError):
+    pass
+
+
+_state_reader = StateReader()
+
+
 def load_state():
-    if STATE_FILE.exists():
-        try:
-            return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        except ValueError:
-            log("state.json 损坏，重新开始")
-    return {}
+    try:
+        # Keep the current cache layout. No workflow input distinguishes a first run from eviction.
+        return _state_reader.read(STATE_FILE, log)
+    except (OSError, ValueError) as exc:
+        raise StateError("提醒状态读取失败，未重置") from exc
 
 
 def save_state(state):
-    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+    try:
+        raw = json.dumps(state, ensure_ascii=False).encode("utf-8")
+        checked_state(raw)
+        atomic_write(STATE_FILE, raw)
+    except (OSError, ValueError, TypeError) as exc:
+        raise StateError("无法安全写入状态") from exc
 
-
-# ---------------------------------------------------------------- 主流程
 
 def canary(op):
     """对照查询：返回查到的航次数；出错返回错误说明。"""
     frm, to = CANARY[op]
-    first = dt.date.today() + dt.timedelta(days=3)
+    first = oslo_today() + dt.timedelta(days=3)
     sample = {"id": "CANARY", "routes": [{"from": frm, "to": to}], "adults": 2, "operators": [op],
               "dates": [(first + dt.timedelta(days=i)).isoformat() for i in range(28)],
               "categories": DEFAULT_CATEGORIES}
@@ -826,10 +844,11 @@ def report_due(c, st, now):
 
 
 def daily_report(state, customers, active, failed):
-    """每天发一次“监控正常运行”日报给管理员。哪天没收到，就说明定时任务停了或整个流程崩了。"""
+    """汇总本轮覆盖情况及对照检查；异常时标题不能声称正常。"""
     now = dt.datetime.now(BEIJING)
     if now.hour < REPORT_HOUR or state.get("last_report") == now.date().isoformat():
         return
+    warning = False
     runs = state.get("runs_since_report", 0)
     since = state.get("last_report_at")
     lines = [f"北京时间 {now:%m-%d %H:%M}，监控中客户 {len(active)} 个（共 {len(customers)} 个）。"]
@@ -838,6 +857,7 @@ def daily_report(state, customers, active, failed):
         expect = hours * 60 / CHECK_INTERVAL_MIN
         lines.append(f"过去 {hours:.0f} 小时运行 {runs} 次（理想约 {expect:.0f} 次）。")
         if expect and runs < expect * 0.5:
+            warning = True
             lines.append("⚠ 运行次数不到一半，GitHub 定时明显延迟或漏跑。")
     for op in OPERATORS:
         if not any(op in c["operators"] for c in active):
@@ -846,14 +866,14 @@ def daily_report(state, customers, active, failed):
         frm, to = CANARY[op]
         status = "本轮查询失败" if op in failed else "正常"
         warn = " ⚠ 查不到任何航次，接口可能有变化，请跑一次 selftest 看看" if n == 0 or isinstance(n, str) else ""
+        warning = warning or bool(warn)
         lines.append(f"{OPERATORS[op]}：{status}；对照查询 {PORT_NAMES[frm]}→{PORT_NAMES[to]} 未来四周 {n} 个航次{warn}")
     cst = state.get("customers", {})
     for c in active:
         st = cst.get(c["id"], {})
-        lines.append(f"  {c['id']}：{'、'.join(route_name(r) for r in c['routes'])} {','.join(c['dates'])}，"
-                     f"当前可订 {len(st.get('seen', {}))} 项，已提醒 {st.get('alerts', 0)} 次")
-    ok, _ = notify("admin", admin_channels(), "【日报】余票监控运行正常", "\n".join(lines) +
-                   "\n\n每天这个时间左右发一次。哪天没收到，请去 GitHub Actions 看看定时任务是不是停了。")
+        status = "本轮结果不完整" if not complete(c["operators"], failed) else "本轮覆盖完整"
+        lines.append(f"  {c['id']}：{status}，累计已提醒 {st.get('alerts', 0)} 次")
+    ok, _ = notify("admin", admin_channels(), report_subject(failed, warning), "\n".join(lines))
     if ok:
         state["last_report"] = now.date().isoformat()
         state["last_report_at"] = now.isoformat(timespec="seconds")
@@ -861,7 +881,7 @@ def daily_report(state, customers, active, failed):
 
 
 def check(customers):
-    today = dt.date.today()
+    today = oslo_today()
     state = load_state()
     state["runs_since_report"] = state.get("runs_since_report", 0) + 1
     cstate = state.setdefault("customers", {})
@@ -893,7 +913,7 @@ def check(customers):
             failed.add(op)
             state[key] = state.get(key, 0) + 1
             n = state[key]
-            log(f"[{op}] 查询失败（连续第 {n} 次）：{e}")
+            log(f"[{op}] 查询失败（连续第 {n} 次）：{type(e).__name__}")
             if n == FAIL_ALERT_AFTER or (n > FAIL_ALERT_AFTER and (n - FAIL_ALERT_AFTER) % FAIL_ALERT_EVERY == 0):
                 notify("admin", admin_channels(), f"【监控异常】{OPERATORS[op]} 连续 {n} 次查询失败",
                        f"最近一次错误：{e}\n\n可能是官网改版或限流。检查 GitHub Actions 日志。")
@@ -910,7 +930,9 @@ def check(customers):
         daily_report(state, customers, active, failed)
         save_state(state)
         return False
-    state["last_ok"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    checked_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    if not failed:
+        state["last_ok"] = checked_at
 
     for c in active:
         cid = c["id"]
@@ -919,25 +941,29 @@ def check(customers):
         if not ops:
             continue
         hits = hits_for({**c, "operators": ops, "_multi": len(c["operators"]) > 1}, voyages)
-        st["checks"] = st.get("checks", 0) + 1
+        # Only complete observations can justify a negative report. Keep positive alerts below.
+        full = complete(c["operators"], failed)
+        if full:
+            st["checks"] = st.get("checks", 0) + 1
         try:
-            customer_notices(c, st, hits, dt.datetime.now(BEIJING), daily=False)
+            if full:
+                customer_notices(c, st, hits, dt.datetime.now(BEIJING), daily=False)
         except Exception as e:  # noqa: BLE001
-            log(f"[{cid}] 确认邮件发送出错：{type(e).__name__}")
+            log(f"[client] 确认邮件发送出错：{type(e).__name__}")
         prev = st["seen"]
         new = [h for h in hits if hit_key(h) not in prev or (h["price"] or 0) < (prev[hit_key(h)] or 0)]
-        log(f"[{cid}] 可订 {len(hits)} 项，新出现 {len(new)} 项")
+        log(f"[client] 可订 {len(hits)} 项，新出现 {len(new)} 项")
         delivered = True
         if new:
             max_alerts = c.get("max_alerts") or 0
             if max_alerts and st["alerts"] >= max_alerts:
-                log(f"[{cid}] 已达提醒上限 {max_alerts} 次，不再发送")
+                log(f"[client] 已达提醒上限 {max_alerts} 次，不再发送")
             else:
                 title, body = alert_text(c, new)
                 delivered, errors = notify(cid, c.get("notify", {}), title, body)
                 if delivered:
                     st["alerts"] += 1
-                    st["last_alert"] = state["last_ok"]
+                    st["last_alert"] = checked_at
                 else:
                     notify("admin", admin_channels(), f"【发送失败】客户 {cid} 有票但提醒没发出去",
                            "失败渠道：" + "; ".join(errors) + "\n\n" + body)
@@ -947,9 +973,10 @@ def check(customers):
             kept = {k: v for k, v in prev.items() if _key_op(k) in failed}
             st["seen"] = {**kept, **{hit_key(h): h["price"] for h in hits}}
         try:
-            customer_notices(c, st, hits, dt.datetime.now(BEIJING), daily=True)
+            if full:
+                customer_notices(c, st, hits, dt.datetime.now(BEIJING), daily=True)
         except Exception as e:  # noqa: BLE001
-            log(f"[{cid}] 日报发送出错：{type(e).__name__}")
+            log(f"[client] 日报发送出错：{type(e).__name__}")
 
     # 清理已删除客户的状态
     ids = {c["id"] for c in customers}
@@ -965,6 +992,7 @@ def check(customers):
 def crash_alert(e):
     """程序本身出错（客户配置写坏、官网返回了意料之外的数据等）：同样告警，不能只在 Actions 里显示红叉。"""
     state = load_state()
+    state.setdefault("customers", {})
     n = state["crash_streak"] = state.get("crash_streak", 0) + 1
     if n == 1 or n % FAIL_ALERT_EVERY == 0:
         try:
@@ -978,14 +1006,16 @@ def crash_alert(e):
 def run_once():
     try:
         return check(load_customers())
+    except StateError:
+        raise
     except Exception as e:  # noqa: BLE001
-        log(f"程序出错：{type(e).__name__}: {e}")
+        log(f"程序出错：{type(e).__name__}")
         crash_alert(e)
         return False
 
 
 def run_loop():
-    """循环查询直到 LOOP_MINUTES 用完。任何一轮出错都只告警、不退出，下一轮照常查。"""
+    """循环查询直到 LOOP_MINUTES 用完。一般异常下一轮重试，状态不可用时停止本次运行。"""
     jitter = float(os.environ.get("JITTER_MAX_SECONDS") or 0)
     if jitter:  # 别总在整点附近请求
         time.sleep(random.uniform(0, jitter))
@@ -995,7 +1025,18 @@ def run_loop():
     while True:
         n += 1
         log(f"===== 第 {n} 轮  {dt.datetime.now(BEIJING):%m-%d %H:%M:%S}（北京时间）")
-        ok = run_once()
+        try:
+            ok = run_once()
+        except StateError:
+            log("[state] 状态不可用，已停止；请检查缓存与磁盘，勿直接重置")
+            try:
+                sent, _ = notify("admin", admin_channels(), "【监控停止】提醒状态异常",
+                                 "未能读取或写入提醒记录。请先核对缓存、磁盘及备份。")
+                if not sent:
+                    log("[state] 管理员告警未发出")
+            except Exception:
+                log("[state] 管理员告警未发出")
+            return False
         if ok is None:
             break
         all_ok = ok and all_ok
@@ -1018,13 +1059,9 @@ def main():
     customers = load_customers()
 
     if mode == "list":
-        today = dt.date.today()
-        for c in customers:
-            routes = "、".join(route_name(r) for r in c["routes"])
-            status = "监控中" if is_active(c, today) else "已停"
-            ops = "+".join(OPERATORS[o].split()[0] for o in c["operators"])
-            log(f"{c['id']}  {status}  {ops}  {routes}  {','.join(c['dates'])}  {c['adults']}人  "
-                f"{'/'.join(c['categories'])}  渠道：{','.join(k for k, v in c.get('notify', {}).items() if v)}")
+        today = oslo_today()
+        active_count = sum(is_active(c, today) for c in customers)
+        log(f"清单总数 {len(customers)}，符合启用条件 {active_count}；不代表正在运行")
         return
 
     if mode == "export":
@@ -1060,7 +1097,7 @@ def main():
             if op not in OPERATORS:
                 sys.exit(f"不认识的公司 {op}，只能是 {list(OPERATORS)}")
         route, _, day = arg.rpartition("@") if "@" in arg else (("", "", arg) if arg[:2] == "20" else (arg, "", ""))
-        day = day or (dt.date.today() + dt.timedelta(days=60)).isoformat()
+        day = day or (oslo_today() + dt.timedelta(days=60)).isoformat()
         frm, _, to = (route or "TOS-SVJ").upper().partition("-")
         cats = list(CATEGORY_INFO) if op == "havila" else DEFAULT_CATEGORIES
         sample = {"id": "SELFTEST", "routes": [{"from": frm, "to": to}], "dates": [day],
@@ -1071,10 +1108,7 @@ def main():
             hits = hits_for(sample, voyages)
         finally:
             f.close()
-        log(f"接口正常：{OPERATORS[op]} {route_name(sample['routes'][0])} {day} 请求 {f.requests_made} 次，"
-            f"返回航次 {sum(len(v) for v in voyages.values())} 个，可订 {len(hits)} 项")
-        for h in hits:
-            log(f"  {h['cat']} {h.get('code', '')} {h['time']} {h['price']} NOK {h.get('label', '')}")
+        log(f"接口响应：{OPERATORS[op]}，请求 {f.requests_made} 次，结果 {len(hits)} 项")
         return
 
     sys.exit(f"不认识的命令：{mode}")
