@@ -5,8 +5,8 @@ name: 挪威邮轮余票监控
 # 定时每 30 分钟启动一次只是“接力”：上一段还在跑时，新的一段排队等着，上一段一结束马上接上。
 # 所以就算 GitHub 定时晚了或漏了一两次，查询也不会断。
 on:
-  # schedule:
-  #   - cron: "7,37 * * * *"
+  schedule:
+    - cron: "7,37 * * * *"
   workflow_dispatch:
     inputs:
       mode:
