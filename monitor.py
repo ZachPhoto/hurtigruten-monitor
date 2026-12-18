@@ -749,8 +749,9 @@ def welcome_text(c, hits):
     body = ("你好！你的挪威邮轮余票监控已经开始运行，详情如下：\n\n" + _plan_text(c) +
             "\n\n" + _current_text(hits, c) +
             "\n\n之后：\n• 一有符合条件的余票，会第一时间发“🎉有票！”提醒\n"
-            + (f"• 每 {report_hours(c):g} 小时发一次监控报告（夜里 {QUIET_START}:00–{QUIET_END}:00 不打扰），"
-               "标题直接写“有余票”或“暂无余票”，告诉你查了多少次、当前余票情况"
+            + (f"• 每 {report_hours(c):g} 小时发一次监控报告"
+               + (f"（夜里 {QUIET_START}:00–{QUIET_END}:00 不打扰），" if quiet_hours(c) else "（全天 24 小时都发），")
+               + "标题直接写“有余票”或“暂无余票”，告诉你查了多少次、当前余票情况"
                if report_hours(c) else "")
             + "\n\n—— 本服务只查询和提醒，不代下单，不保证一定能订到。")
     return title, body
@@ -807,11 +808,16 @@ def report_hours(c):
     return 24.0 if c.get("daily_report", True) else 0.0
 
 
+def quiet_hours(c):
+    """客户是否要夜里 23–8 点勿扰（默认要）。客户资料里 "quiet_hours": false = 全天都发报告。"""
+    return c.get("quiet_hours", True) is not False
+
+
 def report_due(c, st, now):
     hours = report_hours(c)
     if not hours:
         return False
-    if QUIET_START <= now.hour or now.hour < QUIET_END:  # 夜里不打扰（有票提醒不受影响）
+    if quiet_hours(c) and (QUIET_START <= now.hour or now.hour < QUIET_END):  # 夜里不打扰（有票提醒不受影响）
         return False
     last = st.get("last_report_at") or (st.get("welcomed") and f"{st['welcomed']}T{QUIET_END:02d}:00:00+08:00")
     if not last:

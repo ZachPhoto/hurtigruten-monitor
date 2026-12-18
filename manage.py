@@ -151,6 +151,7 @@ def add():
         "notify": notify, "expires": ask("服务截止日期", max(dates), lambda d: dt.date.fromisoformat(d).isoformat()),
         "max_alerts": ask("最多提醒几次（0=不限）", "0", _int), "paused": False,
         "report_hours": ask("几小时给客户发一次监控报告（如 3、6、12、24；0=不发；夜里 23–8 点不发）", "6", _int),
+        "quiet_hours": ask("夜里 23–8 点不发监控报告吗（y=勿扰 / n=全天都发）", "y").lower() != "n",
     })
     save(data)
     print(f"建议上传后在 GitHub Actions 里手动运行一次 test-notify {cid}，确认客户能收到。")
