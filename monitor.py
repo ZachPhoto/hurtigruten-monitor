@@ -669,7 +669,7 @@ def alert_text(c, new):
     short = (best.get("label") or CATEGORY_INFO.get(best["cat"], (best["cat"],))[0]).split("（")[0]
     op_short = {"hurtigruten": "海达路德", "havila": "Havila"}.get(best.get("op"), "")
     # 标题放最前面、最醒目：推送下拉栏一眼就能看出“有票了”
-    title = f"🎉有票！快去订｜{op_short} {best.get('zh', best['route'])} {best['date'][5:]} {short} {best['price']}NOK"
+    title = f"🚨🚨🚨有票了！！！🚨🚨🚨 快去订 {_md(best['date'])} {best.get('zh', best['route'])}"
     ops = [o for o in OPERATORS if any(h.get("op", "hurtigruten") == o for h in new)]
     tips = "".join(BOOKING_HELP[o][1] for o in ops)
     body = ("⚡ 请尽快下单，余票可能几分钟内就被订走！\n\n" + booking_steps(new, c) +
@@ -748,13 +748,18 @@ def welcome_text(c, hits):
     title = f"📌已开始监控｜{_trip(c)}"
     body = ("你好！你的挪威邮轮余票监控已经开始运行，详情如下：\n\n" + _plan_text(c) +
             "\n\n" + _current_text(hits, c) +
-            "\n\n之后：\n• 一有符合条件的余票，会第一时间发“🎉有票！”提醒\n"
+            "\n\n之后：\n• 一有符合条件的余票，会第一时间发“🚨有票了！”提醒\n"
             + (f"• 每 {report_hours(c):g} 小时发一次监控报告"
                + (f"（夜里 {QUIET_START}:00–{QUIET_END}:00 不打扰），" if quiet_hours(c) else "（全天 24 小时都发），")
                + "标题直接写“有余票”或“暂无余票”，告诉你查了多少次、当前余票情况"
                if report_hours(c) else "")
             + "\n\n—— 本服务只查询和提醒，不代下单，不保证一定能订到。")
     return title, body
+
+
+def _md(day):
+    """2027-02-09 -> 2/9"""
+    return f"{int(day[5:7])}/{int(day[8:10])}"
 
 
 def _trip(c):
@@ -767,7 +772,8 @@ def customer_daily_text(c, st, hits, now):
     if hits:
         title = f"✅现在有余票｜{_trip(c)} 可订{len(hits)}项"
     else:
-        title = f"⏳暂无余票·监控中｜{_trip(c)} 已查{n}次"
+        more = f"等{len(c['routes'])}段" if len(c["routes"]) > 1 else ""
+        title = f"监控报告｜暂无余票｜{zh_short(c['routes'][0])}{more} {_md(c['dates'][0])}"
     since = st.get("last_report_at")
     span = "自上次报告以来" if since else "到目前"
     body = (f"截至北京时间 {now:%m-%d %H:%M}，{span}我们查询了官网 {n} 次，"
