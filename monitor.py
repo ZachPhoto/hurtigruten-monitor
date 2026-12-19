@@ -36,6 +36,9 @@ from email.mime.text import MIMEText
 from email.utils import formatdate
 from pathlib import Path
 
+from incidents import QueryFailure, REASONS, RunHealth, category, gap_notice, incident
+from rounds import (RosterUnavailable, confirm_roster, current_roster, deliver_pending,
+                    destinations, plan, prune_pending, summary, track_round)
 from safety import (StateReader, alert_channels as pinned_alert_channels, atomic_write,
                     checked_state, complete, operational_message,
                     record_round, report_subject, validate_ids)
@@ -176,18 +179,19 @@ def _private_key():
     return PrivateKey(hashlib.sha256(KEY_LABEL + pwd.encode()).digest())
 
 
+def _fetch_main_roster():
+    try:
+        subprocess.run(["git", "fetch", "-q", "--depth=1", "origin", "main"], cwd=HERE,
+                       check=True, timeout=60, capture_output=True)
+        return subprocess.run(["git", "show", "FETCH_HEAD:customers.enc"], cwd=HERE,
+                              check=True, timeout=30, capture_output=True, text=True).stdout
+    except subprocess.SubprocessError as exc:
+        raise RosterUnavailable("无法同步清单") from exc
+
+
 def _latest_enc():
-    """在 Actions 里每轮都从 main 拿最新的 customers.enc：新客户提交后几分钟内生效，不用重启监控。"""
     if IN_ACTIONS:
-        try:
-            subprocess.run(["git", "fetch", "-q", "--depth=1", "origin", "main"], cwd=HERE,
-                           check=True, timeout=60, capture_output=True)
-            out = subprocess.run(["git", "show", "FETCH_HEAD:customers.enc"], cwd=HERE,
-                                 timeout=30, capture_output=True, text=True)
-            if out.returncode == 0:
-                return out.stdout.strip()
-        except Exception as e:  # noqa: BLE001
-            log(f"[customers] 拉取最新 customers.enc 失败（{type(e).__name__}），用本次检出的版本")
+        return current_roster(_fetch_main_roster)
     return ENC_FILE.read_text(encoding="utf-8").strip() if ENC_FILE.exists() else ""
 
 
@@ -199,9 +203,14 @@ def decrypt_customers(blob):
         raise RuntimeError("客户资料 customers.enc 解密失败：可能是 Gmail 应用密码换了，需要重新加密") from e
 
 
-def load_customers():
-    enc = _latest_enc()
+def load_customers(enc=None):
+    if enc is None:
+        enc = _latest_enc()
+    if IN_ACTIONS and not enc:
+        raise RosterUnavailable("缺少有效的加密清单")
     raw = decrypt_customers(enc) if enc else os.environ.get("CUSTOMERS_JSON", "").strip()
+    if not raw and IN_ACTIONS:
+        raise RosterUnavailable("清单解密为空")
     if not raw:
         local = HERE / "customers.json"
         if not local.exists():
@@ -302,14 +311,16 @@ class Fetcher:
                 if r.status_code == 200:
                     return self._check_shape(r.json())
                 if r.status_code == 429:
-                    raise RuntimeError("被官网限流（HTTP 429），本轮停止")
-                log(f"[http] status {r.status_code}")
-            except requests.RequestException as e:
-                log(f"[http] {type(e).__name__}")
+                    raise QueryFailure("rate")
+                reason = "http"
+            except requests.Timeout:
+                reason = "timeout"
             except ValueError:
-                log("[http] 返回的不是 JSON")
+                reason = "response"
+            except requests.RequestException:
+                reason = "network"
             if os.environ.get("USE_BROWSER") != "true":
-                raise RuntimeError("普通请求失败；如持续出现，在仓库 Variables 里加 USE_BROWSER=true")
+                raise QueryFailure(reason)
             self._open_browser()
         return self._check_shape(self.browser_page.evaluate(
             """async (b) => {
@@ -325,7 +336,7 @@ class Fetcher:
         """官网改版时返回格式会变：在这里就报错，才能走“连续失败→告警”的流程，而不是后面崩掉没人知道。"""
         if not isinstance(data, list) or any(
                 not isinstance(v, dict) or "departureDateTime" not in v for v in data):
-            raise RuntimeError(f"海达路德接口返回格式变了（{type(data).__name__}），可能是官网改版")
+            raise QueryFailure("response")
         return data
 
     def _open_browser(self):
@@ -392,14 +403,16 @@ class HavilaFetcher:
                 if r.status_code == 200:
                     return r.json()
                 if r.status_code == 429:
-                    raise RuntimeError("被 Havila 限流（HTTP 429），本轮停止")
-                log(f"[havila http] status {r.status_code}")
-            except requests.RequestException as e:
-                log(f"[havila http] {type(e).__name__}")
+                    raise QueryFailure("rate")
+                reason = "http"
+            except requests.Timeout:
+                reason = "timeout"
             except ValueError:
-                log("[havila http] 返回的不是 JSON（可能被 Cloudflare 拦截）")
+                reason = "response"
+            except requests.RequestException:
+                reason = "network"
             if os.environ.get("USE_BROWSER") != "true":
-                raise RuntimeError("Havila 普通请求失败；如持续出现，在仓库 Variables 里加 USE_BROWSER=true")
+                raise QueryFailure(reason)
             self._open_browser()
         return self.browser_page.evaluate(
             """async ([url, b]) => {
@@ -423,7 +436,7 @@ class HavilaFetcher:
         out = []
         data = self.post(self.body(frm, to, adults, first, last))
         if not isinstance(data, list):
-            raise RuntimeError(f"Havila 接口返回格式变了（{type(data).__name__}），可能是官网改版")
+            raise QueryFailure("response")
         for p in data:
             if p.get("locFrom") != frm or p.get("locTo") != to:
                 continue
@@ -771,7 +784,7 @@ def alarm_text(c, new):
     title = f"有票了！{_md(best['date'])} {route} 快去订"
     body = (f"发现 {_md(best['date'])} {best['time']} {route} 有可订舱位"
             + (f"，最低 {min(lows)} NOK/人" if lows else "") + "。\n"
-            "请马上打开邮箱看下一封详情，尽快到官网下单。")
+            "请打开邮箱查看对应的详情邮件，尽快到官网下单。")
     return title, body
 
 
@@ -972,107 +985,138 @@ def report_due(c, st, now):
 
 
 def daily_report(state, customers, active, failed):
-    """汇总本轮覆盖情况及对照检查；异常时标题不能声称正常。"""
     now = dt.datetime.now(BEIJING)
     if now.hour < REPORT_HOUR or state.get("last_report") == now.date().isoformat():
-        return
-    warning = False
-    runs = state.get("runs_since_report", 0)
-    since = state.get("last_report_at")
-    lines = [f"北京时间 {now:%m-%d %H:%M}，监控中客户 {len(active)} 个（共 {len(customers)} 个）。"]
-    if since:
-        hours = (now - dt.datetime.fromisoformat(since)).total_seconds() / 3600
-        expect = hours * 60 / CHECK_INTERVAL_MIN
-        lines.append(f"过去 {hours:.0f} 小时运行 {runs} 次（理想约 {expect:.0f} 次）。")
-        if expect and runs < expect * 0.5:
-            warning = True
-            lines.append("⚠ 运行次数不到一半，GitHub 定时明显延迟或漏跑。")
+        return False
+    pending = sum(len(state["customers"].get(c["id"], {}).get("pending", [])) for c in active)
+    stats = state.get("period", {})
+    lines, problems = summary(stats, pending, max(15, CHECK_INTERVAL_MIN * 3))
+    if any(not destinations(c.get("notify", {})) for c in active):
+        problems.append("存在无有效提醒渠道的监控")
+    lines.insert(0, f"北京时间 {now:%m-%d %H:%M}，活跃监控 {len(active)}，清单共 {len(customers)} 条。")
+    if stats.get("start"):
+        start = dt.datetime.fromisoformat(stats["start"]).astimezone(BEIJING)
+        lines.insert(1, f"统计起点 {start:%m-%d %H:%M}（不是自然日）")
     for op in OPERATORS:
         if not any(op in c["operators"] for c in active):
             continue
-        n = canary(op)
-        frm, to = CANARY[op]
-        status = "本轮查询失败" if op in failed else "正常"
-        warn = " ⚠ 查不到任何航次，接口可能有变化，请跑一次 selftest 看看" if n == 0 or isinstance(n, str) else ""
-        warning = warning or bool(warn)
-        lines.append(f"{OPERATORS[op]}：{status}；对照查询 {PORT_NAMES[frm]}→{PORT_NAMES[to]} 未来四周 {n} 个航次{warn}")
-    cst = state.get("customers", {})
+        try:
+            n = canary(op)
+        except Exception:
+            n = None
+        status = "查询失败" if op in failed else "查询成功"
+        if not isinstance(n, int) or n <= 0:
+            problems.append(f"核查{OPERATORS[op]}对照查询")
+            control = "无结果或失败"
+        else:
+            control = f"{n} 个航次"
+        lines.append(f"{OPERATORS[op]}：本轮{status}，对照查询 {control}")
     for c in active:
-        st = cst.get(c["id"], {})
-        status = "本轮结果不完整" if not complete(c["operators"], failed) else "本轮覆盖完整"
-        lines.append(f"  {c['id']}：{status}，累计已提醒 {st.get('alerts', 0)} 次")
-    ok, _ = service_alert(report_subject(failed, warning), "\n".join(lines))
+        st = state["customers"].get(c["id"], {})
+        status = "覆盖完整" if complete(c["operators"], failed) else "结果不完整"
+        lines.append(f"  {c['id']}：本轮{status}，累计提醒 {st.get('alerts', 0)} 次")
+    lines.insert(1, "需关注：" + ("；".join(problems) if problems else "未发现异常"))
+    ok, _ = service_alert(report_subject(failed, bool(problems)), "\n".join(lines))
     if ok:
         state["last_report"] = now.date().isoformat()
         state["last_report_at"] = now.isoformat(timespec="seconds")
-        state["runs_since_report"] = 0
+        state.pop("runs_since_report", None)
+        state["period"] = {"start": now.isoformat(timespec="seconds"),
+                           "previous": stats["previous"], "segment": stats["previous"]}
+    return ok
 
 
-def check(customers):
+def end_notices(customers, active_ids, cstate):
+    for c in customers:
+        st = cstate.get(c["id"])
+        if st and st.get("welcomed") and c["id"] not in active_ids:
+            ok, _ = notify(c["id"], c.get("notify", {}), *end_text(c, bool(c.get("paused"))))
+            if ok:
+                st["welcomed"] = None
+
+
+def check(customers, snapshot=None, health=None):
     today = oslo_today()
     state = load_state()
-    state["runs_since_report"] = state.get("runs_since_report", 0) + 1
     cstate = state.setdefault("customers", {})
     active = [c for c in customers if is_active(c, today)]
     log(f"客户 {len(customers)} 个，监控中 {len(active)} 个")
-    # 发过“已开始监控”、现在停了（暂停/到期）的客户：发一封“监控已结束”
-    for c in customers:
-        st = cstate.get(c["id"])
-        if st and st.get("welcomed") and c not in active:
-            ok, _ = notify(c["id"], c.get("notify", {}), *end_text(c, bool(c.get("paused"))))
-            if ok:
-                st["welcomed"] = None  # 以后恢复监控会重新发确认
+    active_ids = {c["id"] for c in active}
+    ids = {c["id"] for c in customers}
+    prune_pending(cstate, ids, active_ids)
     if not active:
+        if snapshot is not None:
+            confirm_roster(snapshot, _fetch_main_roster)
+        end_notices(customers, active_ids, cstate)
         state.pop("last_active_round", None)
+        state.setdefault("period", {}).pop("previous", None)
+        state["period"].pop("last_complete", None)
+        state["period"].pop("segment", None)
+        state.pop("roster_failures", None)
         state.pop("crash_streak", None)
         save_state(state)
         return None  # 没有要监控的客户：循环也不用继续了
 
-    if record_round(state, dt.datetime.now(dt.timezone.utc), CHECK_INTERVAL_MIN):
-        service_alert("【监控间隔异常】已重新开始检查",
-                      "两轮检查之间出现较长空档，期间余票情况未知。请核查任务调度和运行记录。")
+    started = dt.datetime.now(dt.timezone.utc)
+    health = health or RunHealth()
+    previous = state.get("last_active_round")
+    if record_round(state, started, CHECK_INTERVAL_MIN):
+        health.stats["gaps"] = health.stats.get("gaps", 0) + 1
+        service_alert("【监控间隔异常】已重新开始检查", gap_notice(previous, started.astimezone(BEIJING)))
 
     # 两家公司分开查、分开记失败次数：一家官网出问题不影响另一家的客户
-    voyages, failed = {}, set()
+    voyages, failed, faults = {}, set(), {}
     for op in OPERATORS:
         users = [c for c in active if op in c["operators"]]
         if not users:
             continue
-        f = HavilaFetcher() if op == "havila" else Fetcher()
         key = "fail_streak" if op == "hurtigruten" else f"fail_streak_{op}"
+        f = None
         try:
+            f = HavilaFetcher() if op == "havila" else Fetcher()
             voyages.update(fetch_all({op: f}, [{**c, "operators": [op]} for c in users]))
-        except Exception as e:  # noqa: BLE001
+        except Exception as exc:
             failed.add(op)
-            state[key] = state.get(key, 0) + 1
-            n = state[key]
-            log(f"[{op}] 查询失败（连续第 {n} 次）：{type(e).__name__}")
-            if n == FAIL_ALERT_AFTER or (n > FAIL_ALERT_AFTER and (n - FAIL_ALERT_AFTER) % FAIL_ALERT_EVERY == 0):
-                notify("admin", alert_channels(), f"【监控异常】{OPERATORS[op]} 连续 {n} 次查询失败",
-                       f"最近一次错误：{e}\n\n可能是官网改版或限流。检查 GitHub Actions 日志。")
+            reason = faults[op] = category(exc)
+            incident(health.stats, op, reason)
+            n = state[key] = state.get(key, 0) + 1
+            log(f"[health] {op} 查询失败：{REASONS[reason]}，连续 {n} 轮")
+            if n >= FAIL_ALERT_AFTER and (n - FAIL_ALERT_AFTER) % FAIL_ALERT_EVERY == 0:
+                service_alert(f"【监控异常】{OPERATORS[op]} 连续 {n} 次查询失败",
+                              f"原因类别：{REASONS[reason]}。查询不完整，不能据此判断是否有票。")
             continue
         finally:
-            f.close()
+            if f is not None:
+                try:
+                    f.close()
+                except Exception:
+                    log(f"[health] {op} 清理资源失败")
         log(f"[{op}] 本轮请求官网 {f.requests_made} 次")
         if state.get(key, 0) >= FAIL_ALERT_AFTER:
-            notify("admin", alert_channels(), f"【监控恢复】{OPERATORS[op]} 查询已恢复正常",
-                   f"之前连续失败 {state[key]} 次，现已恢复。")
+            service_alert(f"【监控恢复】{OPERATORS[op]} 查询已恢复正常",
+                          f"此前连续失败 {state[key]} 轮，本轮已完成查询。")
         state[key] = 0
-    if failed and not voyages:
-        state.pop("crash_streak", None)
-        daily_report(state, customers, active, failed)
-        save_state(state)
-        return False
+    # Never use a previous checkout after an outage or send matches from a superseded plan.
+    if snapshot is not None:
+        confirm_roster(snapshot, _fetch_main_roster)
+    end_notices(customers, active_ids, cstate)
+    if state.pop("roster_failures", 0):
+        service_alert("【监控恢复】清单同步已恢复", "已重新确认清单版本。查询状态以当轮结果为准。")
+    requested = {op for c in active for op in c["operators"]}
+    outcome = "failed" if failed and failed == requested else ("partial" if failed else "complete")
+    stats = track_round(state, started, CHECK_INTERVAL_MIN, outcome)
+    for op, reason in faults.items():
+        incident(stats, op, reason)
     checked_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
     if not failed:
         state["last_ok"] = checked_at
 
     for c in active:
         cid = c["id"]
-        st = cstate.setdefault(cid, {"seen": {}, "alerts": 0})
         ops = [o for o in c["operators"] if o not in failed]
         if not ops:
             continue
+        st = cstate.setdefault(cid, {"seen": {}, "alerts": 0})
         hits = hits_for({**c, "operators": ops, "_multi": len(c["operators"]) > 1}, voyages)
         # Only complete observations can justify a negative report. Keep positive alerts below.
         full = complete(c["operators"], failed)
@@ -1083,45 +1127,39 @@ def check(customers):
                 customer_notices(c, st, hits, dt.datetime.now(BEIJING), daily=False)
         except Exception as e:  # noqa: BLE001
             log(f"[client] 确认邮件发送出错：{type(e).__name__}")
-        prev = st["seen"]
-        new = [h for h in hits if hit_key(h) not in prev or (h["price"] or 0) < (prev[hit_key(h)] or 0)]
-        log(f"[client] 可订 {len(hits)} 项，新出现 {len(new)} 项")
-        delivered = True
-        if new:
-            max_alerts = c.get("max_alerts") or 0
-            if max_alerts and st["alerts"] >= max_alerts:
-                log(f"[client] 已达提醒上限 {max_alerts} 次，不再发送")
-            else:
-                # 先发短报警（保证微信弹出），再发带舱位和链接的详情
-                notify(cid, c.get("notify", {}), *alarm_text(c, new))
-                title, body = alert_text(c, new)
-                delivered, errors = notify(cid, c.get("notify", {}), title, body)
-                if delivered:
-                    st["alerts"] += 1
-                    st["last_alert"] = checked_at
-                else:
-                    # 正文只放短报警（不带链接和 emoji），保证微信能弹；详情去 Actions 日志或 Gmail 已发送里看
-                    notify("admin", alert_channels(), f"【发送失败】客户 {cid} 有票但提醒没发出去",
-                           "失败渠道：" + "; ".join(errors) + "\n\n" + alarm_text(c, new)[1].split("\n")[0])
-        # 没送达就不记为“已提醒”，下一轮重试
-        if delivered:
-            # 这轮查询失败的公司，保留它之前的记录，免得恢复后重复提醒
-            kept = {k: v for k, v in prev.items() if _key_op(k) in failed}
-            st["seen"] = {**kept, **{hit_key(h): h["price"] for h in hits}}
+        latest = {hit_key(h): h["price"] for h in hits}
+        targets = destinations(c.get("notify", {}))
+        plan(st, latest, failed, _key_op, targets, c.get("max_alerts") or 0)
+
+        def send_part(leg, keys, channel):
+            selected = set(keys)
+            offers = [h for h in hits if hit_key(h) in selected]
+            try:
+                message = alarm_text(c, offers) if leg == "short" else alert_text(c, offers)
+                ok, _ = notify(cid, channel, *message)
+                return ok
+            except Exception as exc:
+                log(f"[client] 提醒生成或发送失败：{type(exc).__name__}")
+                return False
+
+        warn = deliver_pending(st, latest, targets, send_part, lambda: save_state(state), stats, checked_at)
+        if hits and not targets:
+            st["missing_target"] = st.get("missing_target", 0) + 1
+            warn = st["missing_target"] == 1 or st["missing_target"] % FAIL_ALERT_EVERY == 0
+        else:
+            st.pop("missing_target", None)
+        if warn:
+            service_alert("【发送失败】有余票提醒未能投递", "请核查发信服务和渠道。仍符合条件时只补发未成功的部分。")
         try:
             if full:
                 customer_notices(c, st, hits, dt.datetime.now(BEIJING), daily=True)
         except Exception as e:  # noqa: BLE001
             log(f"[client] 日报发送出错：{type(e).__name__}")
 
-    # 清理已删除客户的状态
-    ids = {c["id"] for c in customers}
-    for cid in list(cstate):
-        if cid not in ids:
-            del cstate[cid]
     state.pop("crash_streak", None)
-    daily_report(state, customers, active, failed)
     save_state(state)
+    if daily_report(state, customers, active, failed):
+        save_state(state)
     return not failed
 
 
@@ -1132,20 +1170,36 @@ def crash_alert(e):
     n = state["crash_streak"] = state.get("crash_streak", 0) + 1
     if n == 1 or n % FAIL_ALERT_EVERY == 0:
         try:
-            notify("admin", alert_channels(), f"【监控异常】程序出错（连续 {n} 次）",
-                   f"{type(e).__name__}: {e}\n\n监控这几轮没有正常工作，请看 GitHub Actions 日志。")
+            service_alert(f"【监控异常】程序出错（连续 {n} 次）",
+                          "本轮未正常完成，请核查运行摘要。")
         except Exception as e2:  # noqa: BLE001
             log(f"告警也发不出去：{type(e2).__name__}")
     save_state(state)
 
 
-def run_once():
+def run_once(health):
     try:
-        return check(load_customers())
+        try:
+            snapshot = _latest_enc() if IN_ACTIONS else None
+            customers = load_customers(snapshot)
+        except Exception as exc:
+            raise RosterUnavailable("本轮清单不可验证") from exc
+        return check(customers, snapshot, health)
     except StateError:
         raise
+    except RosterUnavailable:
+        health.stats["config"] = health.stats.get("config", 0) + 1
+        state = load_state()
+        n = state["roster_failures"] = state.get("roster_failures", 0) + 1
+        track_round(state, dt.datetime.now(dt.timezone.utc), CHECK_INTERVAL_MIN, "config")
+        log("[config] 清单读取失败或已变更，本轮不使用旧配置，下一轮重新读取")
+        if n == 1 or n % FAIL_ALERT_EVERY == 0:
+            service_alert("【监控异常】清单同步未完成", "本轮未使用旧清单，暂停发送余票和周期报告。请核查配置。")
+        save_state(state)
+        return False
     except Exception as e:  # noqa: BLE001
-        log(f"程序出错：{type(e).__name__}")
+        health.stats["crash"] = health.stats.get("crash", 0) + 1
+        log("[health] 本轮发生程序异常")
         crash_alert(e)
         return False
 
@@ -1157,12 +1211,16 @@ def run_loop():
         time.sleep(random.uniform(0, jitter))
     start = time.monotonic()
     interval = CHECK_INTERVAL_MIN * 60
+    health = RunHealth()
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY") if IN_ACTIONS else None
     all_ok, n = True, 0
+    final_retry = False
     while True:
         n += 1
         log(f"===== 第 {n} 轮  {dt.datetime.now(BEIJING):%m-%d %H:%M:%S}（北京时间）")
         try:
-            ok = run_once()
+            ok = run_once(health)
+            health.record(ok)
         except StateError:
             log("[state] 状态不可用，已停止；请检查缓存与磁盘，勿直接重置")
             try:
@@ -1172,15 +1230,24 @@ def run_loop():
                     log("[state] 管理员告警未发出")
             except Exception:
                 log("[state] 管理员告警未发出")
-            return False
+            return health.finish(log, summary_path, fatal=True)
         if ok is None:
             break
         all_ok = ok and all_ok
         next_at = start + n * interval + random.uniform(-20, 20)
-        if not LOOP_MINUTES or next_at - start > LOOP_MINUTES * 60:
+        if final_retry or not LOOP_MINUTES:
             break
+        if next_at - start > LOOP_MINUTES * 60:
+            if not IN_ACTIONS or not health.allow_final_retry(
+                    time.monotonic() - start, next_at - start, interval, LOOP_MINUTES * 60):
+                break
+            final_retry = True
+            log("[health] 末轮首次短暂异常，保留下一个正常间隔复核一次")
         time.sleep(max(5.0, next_at - time.monotonic()))
-    return all_ok
+    # Do not carry the first transient failure into the exit code after recovery.
+    if not all_ok and health.last:
+        log("::warning::本段存在失败轮次，最终已恢复；请查看运行摘要。")
+    return health.finish(log, summary_path)
 
 
 def main():
