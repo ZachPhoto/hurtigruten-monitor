@@ -1,9 +1,7 @@
 name: 挪威邮轮余票监控
+run-name: ${{ (github.event.inputs.mode || 'check') == 'check' && 'monitor / check' || 'monitor / manual' }}
 
-# 有客户时把下面两行取消注释即开启定时监控。没有客户时脚本会直接退出，几乎不耗时间。
-# 查询频率不靠定时：每次运行会在里面循环查询约 2 小时（每 5 分钟一次，仓库变量 CHECK_INTERVAL_MIN 可改），
-# 定时每 30 分钟启动一次只是“接力”：上一段还在跑时，新的一段排队等着，上一段一结束马上接上。
-# 所以就算 GitHub 定时晚了或漏了一两次，查询也不会断。
+# 活跃时在状态保存并核验后接力。定时作为后备，共用同一条 check 队列。
 on:
   schedule:
     - cron: "7,37 * * * *"
@@ -15,6 +13,14 @@ on:
       target:
         description: "test-notify 时填客户编号（如 C001）、admin，或 alerts（异常提醒邮箱）；selftest 时可填日期或航线（如 2027-02-07、BGO-TRD@2027-01-20、havila:TOS-SVJ@2027-01-11）"
         default: admin
+      previous_state:
+        description: "自动接力使用的上一段缓存键，手动运行留空"
+        type: string
+        default: ""
+      relay_retry:
+        description: "自动接力已用过一次失败重试，手动运行保持关闭"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -28,6 +34,11 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 140
+    outputs:
+      relay: ${{ steps.run.outputs.relay }}
+      outcome: ${{ steps.run.outcome }}
+      saved: ${{ steps.verify.outputs.cache-hit }}
+      saved_key: ${{ steps.verify.outputs.cache-matched-key }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -41,14 +52,28 @@ jobs:
 
       # 提醒记录存在 Actions 缓存里，不提交到公开仓库
       - name: Restore state
+        id: restore
         if: ${{ (github.event.inputs.mode || 'check') == 'check' }}
         uses: actions/cache/restore@v4
         with:
           path: state
-          key: state-${{ github.run_id }}
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: state-
 
+      # 不强行恢复旧键。排队期间若已有更新的状态，不能倒退或从空记录开始。
+      - name: Check predecessor
+        if: ${{ github.event.inputs.previous_state && (github.event.inputs.mode || 'check') == 'check' }}
+        env:
+          EXPECTED: ${{ github.event.inputs.previous_state }}
+          RESTORED: ${{ steps.restore.outputs.cache-matched-key }}
+        run: |
+          if [[ "$RESTORED" != "$EXPECTED" || ! -s state/state.json ]]; then
+            echo "::error::接力缓存缺失或已被更新，停止本次查询"
+            exit 1
+          fi
+
       - name: Run monitor
+        id: run
         env:
           CUSTOMERS_JSON: ${{ secrets.CUSTOMERS_JSON }}
           ADMIN_NOTIFY: ${{ secrets.ADMIN_NOTIFY }}
@@ -65,11 +90,23 @@ jobs:
         run: python monitor.py "$MODE" "$TARGET"
 
       - name: Save state
-        if: ${{ always() && (github.event.inputs.mode || 'check') == 'check' }}
+        id: save
+        if: ${{ always() && (github.event.inputs.mode || 'check') == 'check' && steps.run.outcome != 'skipped' && steps.restore.outcome == 'success' }}
         uses: actions/cache/save@v4
         with:
           path: state
           key: state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # save 可能只给 warning。仅核验本次实际键，不能用 state- 前缀命中替代。
+      - name: Verify saved state
+        id: verify
+        if: ${{ !cancelled() && steps.save.outcome == 'success' && steps.run.outputs.relay == 'yes' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
+          lookup-only: true
+          fail-on-cache-miss: true
 
       # 公开仓库 60 天没有提交，GitHub 会自动停掉定时任务。每天最多提交一次日期，保持仓库“活跃”。
       - name: Keep alive
@@ -80,3 +117,56 @@ jobs:
           git config user.email "monitor-bot@users.noreply.github.com"
           git add heartbeat.txt
           git diff --cached --quiet || (git commit -m "heartbeat" && git push)
+
+  # 仅此任务可派发，不检出代码、不接触查询和通知的凭据。
+  relay:
+    needs: check
+    if: >-
+      ${{ !cancelled() && github.repository == 'lukaphoto2024-alt/hurtigruten-monitor' &&
+          github.ref == 'refs/heads/main' && (github.event.inputs.mode || 'check') == 'check' &&
+          needs.check.outputs.relay == 'yes' && needs.check.outputs.saved == 'true' }}
+    permissions:
+      actions: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 13
+    steps:
+      - name: Relay next run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUTCOME: ${{ needs.check.outputs.outcome }}
+          SAVED_KEY: ${{ needs.check.outputs.saved_key }}
+          RETRIED: ${{ github.event.inputs.relay_retry || 'false' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          workflow="repos/$GITHUB_REPOSITORY/actions/workflows/monitor.yml"
+          skip_if_queued() {
+            local count
+            count=$(gh api "$workflow/runs?branch=main&per_page=100" | jq -er --arg id "$GITHUB_RUN_ID" '
+              [.workflow_runs[] | select((.id | tostring) != $id)
+                | select(.status == "pending" or .status == "queued" or .status == "waiting" or .status == "requested")
+                | select(.event == "schedule" or (.event == "workflow_dispatch" and .display_title == "monitor / check"))]
+              | length')
+            if (( count > 0 )); then
+              echo "已有查询排队，不重复派发"
+              exit 0
+            fi
+          }
+
+          retry=false
+          if [[ "$OUTCOME" == failure ]]; then
+            if [[ "$RETRIED" == true ]]; then
+              echo "::warning::连续失败，停止自动接力，等待定时或人工检查"
+              exit 0
+            fi
+            skip_if_queued
+            sleep 600
+            retry=true
+          elif [[ "$OUTCOME" != success ]]; then
+            exit 0
+          fi
+
+          skip_if_queued
+          [[ "$SAVED_KEY" =~ ^state-${GITHUB_RUN_ID}-[0-9]+$ ]]
+          gh api --method POST "$workflow/dispatches" -f ref=main -f 'inputs[mode]=check' \
+            -f "inputs[previous_state]=$SAVED_KEY" -f "inputs[relay_retry]=$retry"
