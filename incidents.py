@@ -57,6 +57,7 @@ class RunHealth:
         self.stats = {}
         self.last = None
         self.idle = False
+        self.active = False  # Only set after a verified check, never by config/crash handlers.
 
     def record(self, result):
         if result is None:

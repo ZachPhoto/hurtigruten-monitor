@@ -1184,7 +1184,9 @@ def run_once(health):
             customers = load_customers(snapshot)
         except Exception as exc:
             raise RosterUnavailable("本轮清单不可验证") from exc
-        return check(customers, snapshot, health)
+        result = check(customers, snapshot, health)
+        health.active = result is not None
+        return result
     except StateError:
         raise
     except RosterUnavailable:
@@ -1247,6 +1249,11 @@ def run_loop():
     # Do not carry the first transient failure into the exit code after recovery.
     if not all_ok and health.last:
         log("::warning::本段存在失败轮次，最终已恢复；请查看运行摘要。")
+    # Decide once at the end. A later idle round overrides all earlier activity.
+    output = os.environ.get("GITHUB_OUTPUT")
+    if IN_ACTIONS and LOOP_MINUTES and output:
+        with open(output, "a", encoding="utf-8") as stream:
+            stream.write("relay=yes\n" if health.active and not health.idle else "relay=no\n")
     return health.finish(log, summary_path)
 
 
