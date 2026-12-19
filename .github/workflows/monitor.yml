@@ -37,8 +37,8 @@ jobs:
     outputs:
       relay: ${{ steps.run.outputs.relay }}
       outcome: ${{ steps.run.outcome }}
-      saved: ${{ steps.verify.outputs.cache-hit }}
-      saved_key: ${{ steps.verify.outputs.cache-matched-key }}
+      saved: ${{ steps.confirm.outcome == 'success' }}
+      saved_attempt: ${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -108,6 +108,20 @@ jobs:
           lookup-only: true
           fail-on-cache-miss: true
 
+      # 完整缓存键可能被当作敏感输出过滤。只在本任务内比较，不跨任务传键。
+      - name: Confirm saved key
+        id: confirm
+        if: ${{ !cancelled() && steps.verify.outcome == 'success' }}
+        env:
+          HIT: ${{ steps.verify.outputs.cache-hit }}
+          MATCHED: ${{ steps.verify.outputs.cache-matched-key }}
+        shell: bash
+        run: |
+          if [[ "$HIT" != true || "$MATCHED" != "state-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]]; then
+            echo "::error::本次保存的缓存键未精确命中，停止接力"
+            exit 1
+          fi
+
       # 公开仓库 60 天没有提交，GitHub 会自动停掉定时任务。每天最多提交一次日期，保持仓库“活跃”。
       - name: Keep alive
         if: always() && github.event_name == 'schedule'
@@ -134,7 +148,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           OUTCOME: ${{ needs.check.outputs.outcome }}
-          SAVED_KEY: ${{ needs.check.outputs.saved_key }}
+          SAVED_ATTEMPT: ${{ needs.check.outputs.saved_attempt }}
           RETRIED: ${{ github.event.inputs.relay_retry || 'false' }}
         shell: bash
         run: |
@@ -167,6 +181,11 @@ jobs:
           fi
 
           skip_if_queued
-          [[ "$SAVED_KEY" =~ ^state-${GITHUB_RUN_ID}-[0-9]+$ ]]
+          # 单独重跑 relay 时，保存缓存的 check 可能属于更早的 attempt。
+          if [[ ! "$SAVED_ATTEMPT" =~ ^[1-9][0-9]*$ ]] || (( SAVED_ATTEMPT > GITHUB_RUN_ATTEMPT )); then
+            echo "::error::缺少有效的缓存保存轮次，停止接力"
+            exit 1
+          fi
+          key="state-$GITHUB_RUN_ID-$SAVED_ATTEMPT"
           gh api --method POST "$workflow/dispatches" -f ref=main -f 'inputs[mode]=check' \
-            -f "inputs[previous_state]=$SAVED_KEY" -f "inputs[relay_retry]=$retry"
+            -f "inputs[previous_state]=$key" -f "inputs[relay_retry]=$retry"

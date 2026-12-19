@@ -62,7 +62,12 @@ class WorkflowTests(unittest.TestCase):
 
     def script(self, step):
         block = self.workflow.split("- name: " + step + "\n", 1)[1]
-        return textwrap.dedent(block.split("run: |\n", 1)[1].split("\n\n      - name:", 1)[0])
+        lines = []
+        for line in block.split("run: |\n", 1)[1].splitlines():
+            if line.strip() and not line.startswith(" " * 10):
+                break
+            lines.append(line)
+        return textwrap.dedent("\n".join(lines))
 
     def test_cache_guard(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -80,13 +85,31 @@ class WorkflowTests(unittest.TestCase):
     def test_wiring(self):
         self.assertIn("cancel-in-progress: false", self.workflow)
         self.assertIn("needs.check.outputs.saved == 'true'", self.workflow)
+        self.assertIn("saved: ${{ steps.confirm.outcome == 'success' }}", self.workflow)
+        self.assertIn("saved_attempt: ${{ github.run_attempt }}", self.workflow)
+        self.assertIn("SAVED_ATTEMPT: ${{ needs.check.outputs.saved_attempt }}", self.workflow)
+        self.assertNotIn("saved_key", self.workflow.lower())
+        self.assertNotIn("cache-matched-key", self.workflow.split("    outputs:", 1)[1].split("    steps:", 1)[0])
         self.assertIn("lookup-only: true", self.workflow)
         self.assertIn("fail-on-cache-miss: true", self.workflow)
         self.assertEqual(self.workflow.count("actions: write"), 1)
         self.assertNotIn("actions: write", self.workflow.split("\n  relay:")[0])
         self.assertNotIn("secrets.", self.workflow.split("\n  relay:")[1])
 
-    def dispatch(self, *, outcome="success", retried="false", runs=(), key="state-42-2", fail=False):
+    def test_exact_key_required_before_handoff(self):
+        for hit, matched, valid in [("true", "state-42-2", True), ("false", "state-42-2", False),
+                                    ("true", "state-42-1", False), ("true", "state-41-2", False),
+                                    ("true", "state-42-20", False), ("true", "", False),
+                                    ("true", "state-**-2", False), ("", "state-42-2", False)]:
+            with self.subTest(hit=hit, matched=matched):
+                result = subprocess.run([shutil.which("bash"), "-ec", self.script("Confirm saved key")],
+                                        env={"PATH": "", "GITHUB_RUN_ID": "42", "GITHUB_RUN_ATTEMPT": "2",
+                                             "HIT": hit, "MATCHED": matched},
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, valid)
+                self.assertNotIn("state-", result.stdout + result.stderr)
+
+    def dispatch(self, *, outcome="success", retried="false", runs=(), attempt="2", fail=False):
         # Only jq is available on PATH. Even a broken mock cannot reach the real CLI.
         with tempfile.TemporaryDirectory() as directory:
             jq = shutil.which("jq")
@@ -105,12 +128,19 @@ class WorkflowTests(unittest.TestCase):
             sleep() { echo "wait $1"; }
             """
             env = {"PATH": directory, "GITHUB_REPOSITORY": "stub/repo", "GITHUB_RUN_ID": "42",
-                   "OUTCOME": outcome, "RETRIED": retried, "SAVED_KEY": key, "FAIL": str(fail),
+                   "OUTCOME": outcome, "RETRIED": retried, "FAIL": str(fail),
+                   "GITHUB_RUN_ATTEMPT": "2", "SAVED_ATTEMPT": attempt,
                    "RESPONSE": json.dumps({"workflow_runs": runs})}
             result = subprocess.run([shutil.which("bash"), "-c", stub + self.script("Relay next run")],
                                     env=env, cwd=directory, capture_output=True, text=True, timeout=5)
-            self.assertEqual(result.returncode == 0, not fail and key == "state-42-2", result.stderr)
+            self.assertEqual(result.returncode == 0, not fail and attempt in ("1", "2"), result.stderr)
             return result.stdout
+
+    def test_relay_rerun_uses_verified_attempt_without_key_output(self):
+        out = self.dispatch(attempt="1")
+        self.assertEqual(out.count("POST"), 1)
+        self.assertIn("inputs[previous_state]=state-42-1", out)
+        self.assertNotIn("state-42-2", out)
 
     def test_queue_and_single_dispatch(self):
         for event in ("schedule", "workflow_dispatch"):
@@ -133,4 +163,5 @@ class WorkflowTests(unittest.TestCase):
     def test_fail_closed(self):
         self.assertNotIn("POST", self.dispatch(outcome="cancelled"))
         self.assertNotIn("POST", self.dispatch(fail=True))
-        self.assertNotIn("POST", self.dispatch(key="state-41-2"))
+        for invalid in ("", "0", "01", "3", "***", "1+1"):
+            self.assertNotIn("POST", self.dispatch(attempt=invalid))
